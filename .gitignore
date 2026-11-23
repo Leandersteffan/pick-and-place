@@ -11,3 +11,4 @@ web/server/.tmp/
 .pytest_cache/
 .hypothesis/
 machine.json
+output/
