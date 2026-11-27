@@ -45,6 +45,8 @@ LAYER_COLORS = {
     "Pick": system_drawing.Color.FromArgb(180, 40, 180),
     "Subtract": system_drawing.Color.FromArgb(120, 40, 160),
     "Grid": system_drawing.Color.FromArgb(20, 20, 20),
+    "Tray": system_drawing.Color.FromArgb(190, 150, 90),
+    "Bed": system_drawing.Color.FromArgb(80, 80, 80),
 }
 
 POINT = 1
@@ -73,6 +75,8 @@ LAYER_KINDS = (
     ("PLA", ("closed solid", "open solid", "mesh", "block")),
     ("Pick", ("point", "curve", "closed solid")),
     ("Subtract", ("closed solid", "open solid", "mesh")),
+    ("Tray", ("mesh",)),
+    ("Bed", ("curve",)),
 )
 
 _after_command = []
@@ -987,7 +991,7 @@ def outside_env():
     return env
 
 
-def gather_job(doc):
+def gather_job(doc, cut=True):
     root = project_root()
     if root is None:
         raise RuntimeError("This script has no file path, so the project folder cannot be found.")
@@ -997,7 +1001,8 @@ def gather_job(doc):
     import machine_config
     machine = machine_config.load_machine(root)
     python_path = machine_config.tool_path(machine, "python")
-    machine_config.tool_path(machine, "orca")
+    if cut:
+        machine_config.tool_path(machine, "orca")
     contacts, traces, components = collect_model(doc)
     builder = load_spec_build()
     boxes = [(kind, box) for kind, _brep, box in components]
@@ -1006,7 +1011,7 @@ def gather_job(doc):
         raise RuntimeError(errors[0])
     if not parts:
         raise RuntimeError("Draw a trace or place a part before slicing.")
-    housing = cut_pockets(housing_brep(doc), pocket_cutters(doc, parts))
+    housing = cut_pockets(housing_brep(doc), pocket_cutters(doc, parts)) if cut else None
     trace_count = sum(1 for item in parts if item["type"] == "trace_cloth")
     component_count = len(parts) - trace_count
     return {
@@ -1069,6 +1074,160 @@ def run_slice(job):
     if completed.returncode != 0:
         raise RuntimeError("The slicer failed. See output/slice_log.txt.")
     return "Sliced. The printer file is output/combined_output.gcode."
+
+
+def write_preview_spec(job):
+    spec_dir = os.path.join(job["root"], "output", "tray-preview")
+    os.makedirs(spec_dir, exist_ok=True)
+    component_index = 0
+    for record in job["parts"]:
+        if record["type"] not in ("pcb", "print"):
+            continue
+        _kind, brep, _box = job["components"][component_index]
+        component_index += 1
+        meshes = meshes_from_brep(brep)
+        if not meshes:
+            raise RuntimeError("A component did not mesh, so its tray pocket cannot be cut.")
+        write_stl(meshes, os.path.join(spec_dir, record["mesh"]))
+    spec_path = os.path.join(spec_dir, "spec.json")
+    with open(spec_path, "w", encoding="utf-8", newline="\n") as handle:
+        json.dump(job["spec"], handle, indent=2)
+        handle.write("\n")
+    return spec_path
+
+
+def run_traygen(job, spec_path, stl_path):
+    code = (
+        "import json,sys\n"
+        "from pipeline.traygen import write_tray\n"
+        "spec=json.load(open(sys.argv[1],encoding='utf-8'))\n"
+        "write_tray(spec,sys.argv[2])\n"
+    )
+    completed = subprocess.run(
+        [job["python"], "-c", code, spec_path, stl_path],
+        cwd=os.path.join(job["root"], "Scripts"),
+        env=outside_env(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    if completed.returncode != 0:
+        lines = [line.strip() for line in (completed.stdout or "").splitlines() if line.strip()]
+        raise RuntimeError(lines[-1] if lines else "The tray was not built.")
+
+
+def ascii_stl_mesh(path):
+    mesh = geometry.Mesh()
+    corners = []
+    with open(path, encoding="utf-8", errors="replace") as handle:
+        for raw in handle:
+            line = raw.strip()
+            if not line.startswith("vertex"):
+                continue
+            parts = line.split()
+            corners.append(geometry.Point3d(float(parts[1]), float(parts[2]), float(parts[3])))
+            if len(corners) == 3:
+                index = mesh.Vertices.Count
+                for point in corners:
+                    mesh.Vertices.Add(point)
+                mesh.Faces.AddFace(index, index + 1, index + 2)
+                corners = []
+    if mesh.Faces.Count == 0:
+        return None
+    mesh.Normals.ComputeNormals()
+    mesh.Compact()
+    return mesh
+
+
+def preview_ids(doc, kinds):
+    ids = []
+    for obj in iter_objects(doc):
+        if obj.Attributes.GetUserString("pip_preview") in kinds:
+            ids.append(obj.Id)
+    return ids
+
+
+def clear_preview(doc):
+    ids = preview_ids(doc, ("tray", "bed"))
+    if ids:
+        doc.Objects.Delete(ids, True)
+
+
+def remove_tray(doc):
+    """Delete the tray mesh. The housing and every other mesh stay where they are."""
+    ids = preview_ids(doc, ("tray",))
+    if not ids:
+        return "There is no generated tray to remove."
+    serial = doc.BeginUndoRecord("Remove tray")
+    try:
+        doc.Objects.Delete(ids, True)
+    finally:
+        doc.EndUndoRecord(serial)
+    doc.Views.Redraw()
+    return "The tray is gone. The housing stayed where it was."
+
+
+def add_preview(doc, shape, layer_name, kind):
+    attributes = docobjects.ObjectAttributes()
+    attributes.LayerIndex = ensure_layer(doc, layer_name)
+    attributes.SetUserString("pip_preview", kind)
+    if isinstance(shape, geometry.Mesh):
+        return doc.Objects.AddMesh(shape, attributes)
+    return doc.Objects.AddCurve(shape, attributes)
+
+
+def bed_curve():
+    corners = [
+        geometry.Point3d(0.5, 1.0, 0.0),
+        geometry.Point3d(270.5, 1.0, 0.0),
+        geometry.Point3d(270.5, 271.0, 0.0),
+        geometry.Point3d(0.5, 271.0, 0.0),
+        geometry.Point3d(0.5, 1.0, 0.0),
+    ]
+    return geometry.Polyline(corners).ToNurbsCurve()
+
+
+def housing_bounds(doc):
+    try:
+        brep = housing_brep(doc)
+    except RuntimeError:
+        return None
+    box = brep.GetBoundingBox(True)
+    if not box.IsValid:
+        return None
+    return (box.Min.X, box.Min.Y, box.Max.X, box.Max.Y)
+
+
+def generate_tray(doc):
+    """Build the real tray and show it. The housing stays where it was drawn."""
+    job = gather_job(doc, cut=False)
+    spec_path = write_preview_spec(job)
+    stl_path = os.path.join(os.path.dirname(spec_path), "tray.stl")
+    run_traygen(job, spec_path, stl_path)
+    from pipeline.geometry import housing_clearance, mesh_bounds
+    tray_bounds = mesh_bounds(stl_path)
+    housing = housing_bounds(doc)
+    shift = 0.0
+    if tray_bounds is not None and housing is not None:
+        shift = housing_clearance(tray_bounds, housing, 10.0)
+    mesh = ascii_stl_mesh(stl_path)
+    if mesh is None:
+        raise RuntimeError("The tray file was empty.")
+    if shift:
+        mesh.Transform(geometry.Transform.Translation(0.0, -shift, 0.0))
+    serial = doc.BeginUndoRecord("Generate tray")
+    try:
+        clear_preview(doc)
+        add_preview(doc, mesh, "Tray", "tray")
+        add_preview(doc, bed_curve(), "Bed", "bed")
+    finally:
+        doc.EndUndoRecord(serial)
+    doc.Views.Redraw()
+    if housing is None:
+        return "Tray is on the Tray layer, at the origin. Add one housing on Default and press Generate tray again to leave the 10 mm gap."
+    if shift:
+        return "Tray is on the Tray layer, {0:.1f} mm clear of the housing. The housing stayed where you built it. Press Generate tray again after you add traces or parts.".format(shift)
+    return "Tray is on the Tray layer. It already clears the housing by 10 mm. Press Generate tray again after you add traces or parts."
 
 
 def show_window():
@@ -1152,6 +1311,12 @@ def show_window():
     def on_hide_grid():
         return hide_grid(doc)
 
+    def on_generate_tray():
+        return generate_tray(doc)
+
+    def on_remove_tray():
+        return remove_tray(doc)
+
     def on_slice():
         global _slicing
         if _slicing:
@@ -1226,13 +1391,14 @@ def show_window():
     stack.Items.Add(forms.StackLayoutItem(pair(button("CR2032", on_part("CR2032.3dm")), button("Refresh", lambda: "Counts updated."))))
     stack.Items.Add(forms.StackLayoutItem(fields))
     stack.Items.Add(forms.StackLayoutItem(pair(button("Show grid", on_show_grid), button("Hide grid", on_hide_grid))))
+    stack.Items.Add(forms.StackLayoutItem(pair(button("Generate tray", on_generate_tray), button("Remove tray", on_remove_tray))))
     stack.Items.Add(forms.StackLayoutItem(button("Slice", on_slice)))
     stack.Items.Add(forms.StackLayoutItem(status))
 
     form = forms.Form()
     form.Title = "Print in place"
-    form.ClientSize = drawing.Size(360, 520)
-    form.MinimumSize = drawing.Size(360, 480)
+    form.ClientSize = drawing.Size(360, 560)
+    form.MinimumSize = drawing.Size(360, 520)
     form.Content = stack
 
     def forget_window(sender, args):

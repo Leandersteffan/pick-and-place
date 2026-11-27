@@ -60,7 +60,7 @@ Without that server the page still shows the print.
 
 Open `plugin/print_in_place.py`. That file is the window. In Rhino 8, run `ScriptEditor`, open it, and press Run. Grasshopper stays closed. It is not an installed package, and it does not use the old Human UI window.
 
-The window builds a housing, cloth traces, and a part such as the sequin. Slice writes `output/combined_output.gcode`. It cuts the trace grooves and the Subtract solids out of the housing, then runs the same pipeline as the Grasshopper button. It does not send a print. This path is in good shape for that part. The printer is the Snapmaker U1.
+The window builds a housing, cloth traces, and a part such as the sequin. Generate tray builds the tray on its own layer and leaves the housing where you drew it. Press it again after you add traces or parts, and the previous tray is replaced. Remove tray deletes that mesh and does not move the housing. Slice writes `output/combined_output.gcode`. It cuts the trace grooves and the Subtract solids out of the housing, then runs the same pipeline as the Grasshopper button. In that printer file the housing is the part that moves, so the gap stays 10 mm. It does not send a print. This path is in good shape for that part. The printer is the Snapmaker U1.
 
 You still need `machine.json`, filled in above. On a Mac, `platform` is `mac`, and the three paths are the files on that Mac.
 
