@@ -1,0 +1,129 @@
+"""POST /api/pocket: the housing minus its pockets, as the Rhino window cuts it before Slice.
+
+Fields: `housing` (one or more STL files, joined into one housing), `cutters` (repeated STL files).
+Each cutter is scaled by 1.001 about its own bounding-box centre, like the Rhino window.
+Answers { housing_stl_b64, volume_before, volume_after }. 400 bad upload, 422 when a mesh is not
+a closed solid or the housing did not get smaller.
+"""
+
+import base64
+import struct
+
+from fastapi import APIRouter, Request
+from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import UploadFile
+
+from pnp_server import bridge  # noqa: F401  (puts Designer/Scripts on sys.path)
+from pipeline.traygen import _mesh_from_triangles, _solid_from_mesh  # noqa: E402  (read-only reuse)
+
+router = APIRouter()
+
+MAX_BYTES = 50 * 1024 * 1024
+ENLARGE = 1.001
+
+
+class PocketError(Exception):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+def _triangles(raw, name):
+    if len(raw) < 84:
+        raise PocketError(400, "{0} is not a binary STL.".format(name))
+    count = struct.unpack_from("<I", raw, 80)[0]
+    if 84 + count * 50 > len(raw):
+        raise PocketError(400, "{0} is shorter than its triangle count.".format(name))
+    out = []
+    for index in range(count):
+        numbers = struct.unpack_from("<12f", raw, 84 + index * 50)
+        out.append([numbers[3:6], numbers[6:9], numbers[9:12]])
+    if not out:
+        raise PocketError(400, "{0} has no triangles.".format(name))
+    return out
+
+
+def _solid(raw, name):
+    try:
+        return _solid_from_mesh(_mesh_from_triangles(_triangles(raw, name)))
+    except RuntimeError as error:
+        raise PocketError(422, "{0} is not a closed solid: {1}".format(name, error)) from error
+
+
+def _enlarged(solid):
+    low, high = solid.bounding_box()[:3], solid.bounding_box()[3:]
+    centre = [(a + b) / 2.0 for a, b in zip(low, high)]
+    return solid.translate([-c for c in centre]).scale([ENLARGE] * 3).translate(centre)
+
+
+def _binary_stl(solid):
+    mesh = solid.to_mesh()
+    verts = mesh.vert_properties
+    faces = mesh.tri_verts
+    out = bytearray(b"pnp-web pocket cut".ljust(80, b" "))
+    out += struct.pack("<I", len(faces))
+    for face in faces:
+        a, b, c = (verts[int(i)] for i in face)
+        ux, uy, uz = float(b[0] - a[0]), float(b[1] - a[1]), float(b[2] - a[2])
+        vx, vy, vz = float(c[0] - a[0]), float(c[1] - a[1]), float(c[2] - a[2])
+        out += struct.pack("<3f", uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx)
+        for point in (a, b, c):
+            out += struct.pack("<3f", float(point[0]), float(point[1]), float(point[2]))
+        out += struct.pack("<H", 0)
+    return bytes(out)
+
+
+def cut(housings, cutters):
+    """housings and cutters are lists of (name, bytes). Returns (stl bytes, volume before, volume after)."""
+    body = None
+    for name, raw in housings:
+        solid = _solid(raw, name)
+        body = solid if body is None else body + solid
+    before = body.volume()
+    for name, raw in cutters:
+        body = body - _enlarged(_solid(raw, name))
+    after = body.volume()
+    if body.is_empty():
+        raise PocketError(422, "Nothing of the housing is left after the pockets are cut.")
+    if after >= before - 0.01:
+        raise PocketError(422, "The housing was not reduced. The pockets were not cut. The housing has to cover the parts and the traces.")
+    return _binary_stl(body), before, after
+
+
+async def _files(form, field):
+    out = []
+    for upload in form.getlist(field):
+        if not isinstance(upload, UploadFile):
+            raise PocketError(400, "field '{0}' must contain files only".format(field))
+        raw = await upload.read()
+        if len(raw) > MAX_BYTES:
+            raise PocketError(400, "{0} is larger than 50 MB".format(upload.filename))
+        out.append((upload.filename or field, raw))
+    return out
+
+
+@router.post("/api/pocket")
+async def pocket_endpoint(request: Request):
+    try:
+        form = await request.form()
+    except Exception as error:
+        return JSONResponse(status_code=400, content={"detail": "request must be multipart/form-data: {0}".format(error)})
+    try:
+        housings = await _files(form, "housing")
+        cutters = await _files(form, "cutters")
+        if not housings:
+            raise PocketError(400, "Upload at least one housing.")
+        if not cutters:
+            raise PocketError(400, "There is nothing to cut out of the housing.")
+        stl, before, after = await run_in_threadpool(cut, housings, cutters)
+    except PocketError as error:
+        return JSONResponse(status_code=error.status, content={"detail": error.message})
+    finally:
+        await form.close()
+    return {
+        "housing_stl_b64": base64.b64encode(stl).decode("ascii"),
+        "volume_before": round(before, 4),
+        "volume_after": round(after, 4),
+    }

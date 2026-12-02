@@ -71,7 +71,7 @@ export interface Project {
   manifest?: Manifest
   pipelineVersion?: string
   warnings: ImportWarning[]
-  source: 'fixture' | 'bundle' | 'folder' | 'autosave' | 'gcode'
+  source: 'fixture' | 'bundle' | 'folder' | 'autosave' | 'gcode' | 'builder'
   /**
    * Opened from a bare gcode file without spec.json. `spec` is a placeholder
    * with no parts; the viewer shows only the bed and the toolpath.

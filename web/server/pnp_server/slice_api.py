@@ -1,6 +1,7 @@
 """POST /api/slice: multipart upload of a Spec and its meshes, run through the unchanged pipeline.
 
-Fields: `spec` (JSON text), `options` (JSON text, optional), `housing` (one file), `meshes` (repeated files).
+Fields: `spec` (JSON text), `options` (JSON text, optional), `housing` (one file), `meshes` (repeated
+files), `write_output` (optional text "true"). Only the builder sends write_output; the viewer does not.
 Errors: 400 bad fields, names, sizes or a file set that does not match the Spec; 409 busy;
 422 { stage: "validate", errors }; 500 { stage, message, log_tail } (no tracebacks).
 """
@@ -16,6 +17,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 
 from pnp_server import bridge, intersections_api
+from pnp_server.gcode_check import check as _gcode_check
 from pnp_server.validation import validate_spec
 
 log = logging.getLogger(__name__)
@@ -94,7 +96,7 @@ async def _collect_files(form):
             raise BadRequest("meshes", "mesh file {0!r} was uploaded twice".format(name))
         files[name] = await _read_upload(upload, "meshes")
         meshes.append(name)
-    unknown = set(form.keys()) - {"spec", "options", "housing", "meshes"}
+    unknown = set(form.keys()) - {"spec", "options", "housing", "meshes", "write_output"}
     if unknown:
         raise BadRequest(sorted(unknown)[0], "unknown field(s): {0}".format(", ".join(sorted(unknown))))
     return housing.filename, meshes, files
@@ -121,7 +123,7 @@ def _match_spec(spec, housing_name, mesh_names):
         raise BadRequest("meshes", "mesh file(s) not named by the spec: {0}".format(", ".join(extra)))
 
 
-def _response(result, intersections):
+def _response(result, intersections, checks, write_error):
     return {
         "gcode": result.gcode,
         "tray_stl_b64": base64.b64encode(result.tray_stl).decode("ascii"),
@@ -131,6 +133,8 @@ def _response(result, intersections):
         "pipeline_version": result.pipeline_version,
         "duration_s": result.duration_s,
         "log_tail": list(result.log_tail),
+        "checks": checks,
+        "write_error": write_error,
     }
 
 
@@ -147,6 +151,8 @@ async def slice_endpoint(request: Request):
             housing_name, mesh_names, files = await _collect_files(form)
         except BadRequest as error:
             return _bad(error)
+        write_output_raw = form.get("write_output")
+        write_output = isinstance(write_output_raw, str) and write_output_raw.lower() == "true"
         if "recompute_tamps" in options and not isinstance(options["recompute_tamps"], bool):
             return _bad(BadRequest("options", "options.recompute_tamps must be true or false"))
 
@@ -192,6 +198,18 @@ async def slice_endpoint(request: Request):
                 status_code=500,
                 content={"stage": "server", "message": str(error) or type(error).__name__, "log_tail": []},
             )
-        return _response(result, intersections)
+
+        checks = []
+        try:
+            checks = list(_gcode_check(result.spec, result.gcode, result.tray_bounds, result.housing_bounds))
+        except Exception:
+            log.exception("gcode_check raised")
+            checks = ["The gcode check could not run."]
+
+        write_error = None
+        if write_output:
+            write_error = await run_in_threadpool(bridge.write_project_output, result, files, checks)
+
+        return _response(result, intersections, checks, write_error)
     finally:
         await form.close()

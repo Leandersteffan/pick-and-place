@@ -885,3 +885,125 @@ code.pointer {
   font-size: 11px;
   white-space: pre-wrap;
 }
+
+/* Builder. The viewer keeps the .app grid above. */
+.builder {
+  display: grid;
+  height: 100%;
+  grid-template-columns: 1fr 320px;
+  grid-template-rows: auto 1fr;
+  grid-template-areas:
+    'tools tools'
+    'view side';
+}
+
+.builder-toolbar {
+  grid-area: tools;
+  flex-wrap: wrap;
+  height: auto;
+  min-height: 40px;
+  padding: 6px 12px;
+}
+
+.builder-toolbar button.active {
+  background: #3d5a80;
+  border-color: #8fb4e8;
+}
+
+.builder-viewport {
+  grid-area: view;
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+}
+
+.builder-side {
+  grid-area: side;
+  overflow: auto;
+  border-left: 1px solid #333;
+  padding: 12px;
+  min-height: 0;
+}
+
+.builder-side h2 {
+  font-size: 13px;
+  margin: 14px 0 6px;
+}
+
+.builder-message {
+  margin: 0 0 8px;
+}
+
+.builder-note {
+  margin: 0;
+  color: #9a9a9a;
+  font-size: 12px;
+}
+
+.builder-readout {
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 12px;
+  white-space: pre-wrap;
+  margin: 0;
+}
+
+.builder-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  margin: 6px 0;
+}
+
+.builder-row input {
+  width: 4.5em;
+}
+
+.builder-side button,
+.builder-side input {
+  font: inherit;
+  color: #ddd;
+  background: #2b2d31;
+  border: 1px solid #44464c;
+  border-radius: 4px;
+  padding: 3px 8px;
+}
+
+.builder-side button:hover {
+  background: #35373c;
+}
+
+.builder-toolbar input {
+  font: inherit;
+  color: #ddd;
+  background: #2b2d31;
+  border: 1px solid #44464c;
+  border-radius: 4px;
+  padding: 2px 4px;
+}
+
+.builder-canvas {
+  position: absolute;
+  inset: 0;
+}
+
+.builder-marquee {
+  position: absolute;
+  pointer-events: none;
+  border: 1px solid #8fb4e8;
+  background: rgba(143, 180, 232, 0.12);
+}
+
+.builder-marquee.crossing {
+  border: 1px dashed #7fd08a;
+  background: rgba(127, 208, 138, 0.12);
+}
+
+.builder-toolbar button.slice {
+  background: #2f6b3a;
+  border-color: #5fb36e;
+}
+
+.builder-toolbar button:disabled {
+  opacity: 0.5;
+}

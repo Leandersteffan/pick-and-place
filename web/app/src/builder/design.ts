@@ -1,0 +1,393 @@
+// The design the builder edits, and the Spec v1 records it compiles to.
+// Trace numbers follow plugin/spec_build.py: width 2.8, height 0.2, pause
+// round(Z / 0.2) + 1, ends extended by width / 2 + 0.15, a contact within
+// 0.5 mm lifts the trace, and a contact under the trace becomes a type-3 tamp.
+import { roundHalfEven, TRACE_HEIGHT, TRACE_SIDE_OFFSET, TRACE_WIDTH } from '../editor/commands'
+import type { ComponentPart, Spec, TracePart, Vec3 } from '../model/spec'
+import { libraryPart, type LibraryId } from './library'
+
+export const SNAP_MM = 3
+export const ANGLE_LIMIT = 0.01
+export const STOCK_HOUSING = { x0: 0, y0: 0, z0: 0, x1: 20, y1: 12, z1: 3 }
+
+export interface Housing {
+  x0: number
+  y0: number
+  z0: number
+  x1: number
+  y1: number
+  z1: number
+}
+
+export interface Placement {
+  id: string
+  libraryId: LibraryId
+  /** World position of the part origin: the settled centre, and the height its bottom is lifted by. */
+  x: number
+  y: number
+  z: number
+}
+
+export interface TraceEnds {
+  id: string
+  x0: number
+  y0: number
+  z0: number
+  x1: number
+  y1: number
+  z1: number
+}
+
+export interface Via {
+  id: string
+  x: number
+  y: number
+  z: number
+}
+
+export interface Design {
+  housing: Housing | null
+  parts: Placement[]
+  traces: TraceEnds[]
+  vias: Via[]
+}
+
+export function housingCenter(housing: Housing | null): { x: number; y: number } {
+  if (!housing) return { x: 0, y: 0 }
+  return { x: (housing.x0 + housing.x1) / 2, y: (housing.y0 + housing.y1) / 2 }
+}
+
+export function housingSize(housing: Housing): Vec3 {
+  return {
+    x: Math.abs(housing.x1 - housing.x0),
+    y: Math.abs(housing.y1 - housing.y0),
+    z: Math.abs(housing.z1 - housing.z0),
+  }
+}
+
+export const LAYER_MM = 0.2
+
+/** Rounds a height to whole 0.2 mm layers, never below one layer. */
+export function snapHeight(height: number): number {
+  if (!Number.isFinite(height)) return LAYER_MM
+  const layers = Math.max(1, Math.round(height / LAYER_MM))
+  return Math.round(layers * LAYER_MM * 1000) / 1000
+}
+
+/** The base corners must differ in both X and Y, so the box has an area. */
+export function cornersError(ax: number, ay: number, bx: number, by: number): string | null {
+  if (![ax, ay, bx, by].every(Number.isFinite)) return 'The housing corners have to be numbers.'
+  if (Math.abs(bx - ax) < 0.5 || Math.abs(by - ay) < 0.5) return 'The housing base needs at least 0.5 mm in X and in Y.'
+  return null
+}
+
+/** Rhino's box: two base corners, then a height. The base sits on Z = 0. */
+export function housingFromCorners(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  height: number,
+): Housing | string {
+  const bad = cornersError(ax, ay, bx, by)
+  if (bad) return bad
+  if (!Number.isFinite(height) || height < LAYER_MM) return `The housing has to be at least ${LAYER_MM} mm tall.`
+  return { x0: Math.min(ax, bx), y0: Math.min(ay, by), z0: 0, x1: Math.max(ax, bx), y1: Math.max(ay, by), z1: height }
+}
+
+export function partBox(part: Placement): [number, number, number, number, number, number] {
+  const lib = libraryPart(part.libraryId)
+  if (!lib) return [part.x, part.y, part.z, part.x, part.y, part.z]
+  const [x0, y0, z0, x1, y1, z1] = lib.box
+  return [x0 + part.x, y0 + part.y, z0 + part.z, x1 + part.x, y1 + part.y, z1 + part.z]
+}
+
+export function partContacts(part: Placement): Vec3[] {
+  const lib = libraryPart(part.libraryId)
+  if (!lib) return []
+  return lib.contacts.map(([x, y, z]) => ({ x: x + part.x, y: y + part.y, z: z + part.z }))
+}
+
+export function designContacts(design: Design): Vec3[] {
+  return design.parts.flatMap(partContacts)
+}
+
+/** Closest contact within `radius` millimetres in XY, or null. */
+export function nearestContact(x: number, y: number, contacts: readonly Vec3[], radius = SNAP_MM): Vec3 | null {
+  let best: Vec3 | null = null
+  let bestD = radius
+  for (const contact of contacts) {
+    const d = Math.hypot(contact.x - x, contact.y - y)
+    if (d <= bestD) {
+      best = contact
+      bestD = d
+    }
+  }
+  return best
+}
+
+/** Square the line off `start`. The longer axis of the pointer wins. */
+export function orthoPoint(start: { x: number; y: number }, pointer: { x: number; y: number }): { x: number; y: number } {
+  const dx = pointer.x - start.x
+  const dy = pointer.y - start.y
+  if (Math.abs(dx) >= Math.abs(dy)) return { x: pointer.x, y: start.y }
+  return { x: start.x, y: pointer.y }
+}
+
+export function pauseLayerOf(height: number): number {
+  const layer = Math.trunc(roundHalfEven(height / 0.2)) + 1
+  return layer < 1 ? 1 : layer
+}
+
+function unit(x0: number, y0: number, x1: number, y1: number): { ux: number; uy: number; length: number } | null {
+  const dx = x1 - x0
+  const dy = y1 - y0
+  const length = Math.hypot(dx, dy)
+  if (length < 1e-9) return null
+  return { ux: dx / length, uy: dy / length, length }
+}
+
+function segmentGap(px: number, py: number, ax: number, ay: number, bx: number, by: number): number | null {
+  const abx = bx - ax
+  const aby = by - ay
+  const span = abx * abx + aby * aby
+  if (span < 1e-12) return null
+  const t = ((px - ax) * abx + (py - ay) * aby) / span
+  if (t < -0.01 || t > 1.01) return null
+  return Math.hypot(px - (ax + t * abx), py - (ay + t * aby))
+}
+
+/** One trace record, or an error. `ends` is the clicked line, before the extension. */
+export function traceRecord(ends: TraceEnds, contacts: readonly Vec3[]): { ok: true; part: TracePart } | { ok: false; error: string } {
+  const direction = unit(ends.x0, ends.y0, ends.x1, ends.y1)
+  if (!direction) return { ok: false, error: 'A trace is too short.' }
+  const { ux, uy, length } = direction
+  const horizontal = Math.abs(uy) < ANGLE_LIMIT
+  const vertical = Math.abs(ux) < ANGLE_LIMIT
+  if (!horizontal && !vertical) return { ok: false, error: 'A trace is not horizontal or vertical.' }
+  if (length < 0.5) return { ok: false, error: 'A trace is too short.' }
+  let z = ends.z0 >= ends.z1 ? ends.z0 : ends.z1
+  for (const contact of contacts) {
+    if (Math.hypot(contact.x - ends.x0, contact.y - ends.y0) <= 0.5 || Math.hypot(contact.x - ends.x1, contact.y - ends.y1) <= 0.5) {
+      const raised = contact.z + TRACE_HEIGHT
+      if (raised > z) z = raised
+    }
+  }
+  const extension = TRACE_WIDTH / 2 + TRACE_SIDE_OFFSET
+  const fromX = ends.x0 - ux * extension
+  const fromY = ends.y0 - uy * extension
+  const toX = ends.x1 + ux * extension
+  const toY = ends.y1 + uy * extension
+  const tamps: TracePart['tamps'] = []
+  if (length >= TRACE_WIDTH) {
+    tamps.push({ x: ends.x0, y: ends.y0, z, type: 0 })
+    tamps.push({ x: ends.x1, y: ends.y1, z, type: 0 })
+  }
+  const top = z
+  const bottom = z - TRACE_HEIGHT - 0.01
+  for (const contact of contacts) {
+    if (contact.z > top || contact.z < bottom) continue
+    const gap = segmentGap(contact.x, contact.y, fromX, fromY, toX, toY)
+    if (gap === null || gap >= TRACE_WIDTH / 2 + 0.001) continue
+    tamps.push({ x: contact.x, y: contact.y, z, type: 3 })
+  }
+  const contactsOnly = tamps.filter((item) => item.type !== 0)
+  const kept = tamps.filter(
+    (item) => item.type !== 0 || !contactsOnly.some((other) => Math.hypot(item.x - other.x, item.y - other.y) <= 3),
+  )
+  const part: TracePart = {
+    type: 'trace_cloth',
+    place: { x: (fromX + toX) / 2, y: (fromY + toY) / 2, z },
+    pause_layer: pauseLayerOf(z),
+    length: Math.hypot(toX - fromX, toY - fromY),
+    width: TRACE_WIDTH,
+    height: TRACE_HEIGHT,
+    horizontal,
+    line_from: { x: fromX, y: fromY, z },
+    line_to: { x: toX, y: toY, z },
+  }
+  if (kept.length > 0) part.tamps = kept
+  return { ok: true, part }
+}
+
+function inside(point: Vec3, box: [number, number, number, number, number, number], margin: number): boolean {
+  const [minX, minY, minZ, maxX, maxY, maxZ] = box
+  return (
+    minX - margin <= point.x && point.x <= maxX + margin &&
+    minY - margin <= point.y && point.y <= maxY + margin &&
+    minZ - margin <= point.z && point.z <= maxZ + margin
+  )
+}
+
+export function componentRecord(part: Placement, mesh: string): ComponentPart | null {
+  const lib = libraryPart(part.libraryId)
+  if (!lib) return null
+  const box = partBox(part)
+  const [minX, minY, minZ, maxX, maxY, maxZ] = box
+  const sizeX = maxX - minX
+  const sizeY = maxY - minY
+  const sizeZ = maxZ - minZ
+  if (sizeX <= 0 || sizeY <= 0) return null
+  const record: ComponentPart = {
+    type: lib.kind,
+    place: { x: (minX + maxX) / 2, y: (minY + maxY) / 2, z: maxZ },
+    pause_layer: pauseLayerOf(maxZ),
+    size: { x: sizeX, y: sizeY, z: sizeZ },
+    bbox_center: { x: (minX + maxX) / 2, y: (minY + maxY) / 2, z: (minZ + maxZ) / 2 },
+    bbox_min: { x: minX, y: minY, z: minZ },
+    tray_offset: 2,
+    mesh,
+  }
+  const holes = partContacts(part).filter((point) => inside(point, box, 0.5))
+  if (holes.length > 0) record.prinjection = holes
+  return record
+}
+
+export function compileSpec(design: Design): { ok: true; spec: Spec } | { ok: false; error: string } {
+  if (!design.housing) return { ok: false, error: 'Make a housing first.' }
+  const contacts = designContacts(design)
+  const parts: Spec['parts'] = []
+  for (const trace of design.traces) {
+    const built = traceRecord(trace, contacts)
+    if (!built.ok) return built
+    parts.push(built.part)
+  }
+  for (const placement of design.parts) {
+    const record = componentRecord(placement, 'part-0.stl')
+    if (!record) return { ok: false, error: `${placement.libraryId} has no area.` }
+    parts.push(record)
+  }
+  parts.forEach((part, index) => {
+    if (part.type === 'pcb' || part.type === 'print') part.mesh = `part-${index}.stl`
+  })
+  return {
+    ok: true,
+    spec: {
+      version: 1,
+      printer: 'snapmaker u1',
+      use_trace_braid: false,
+      housing: 'housing.stl',
+      tray: 'generated',
+      tray_spacing: 3,
+      tray_origin: { x: 0, y: 0, z: 0 },
+      parts,
+    },
+  }
+}
+
+export interface GridDot {
+  x: number
+  y: number
+  z: number
+}
+
+/** Dots over the model, matching the Rhino window's grid. An error string when the spacing is unusable. */
+export function gridDots(
+  bounds: { minX: number; minY: number; maxX: number; maxY: number } | null,
+  spacing: number,
+  height: number,
+): GridDot[] | string {
+  if (!Number.isFinite(spacing) || spacing < 0.2) return 'Grid spacing has to be at least 0.2 mm.'
+  if (!Number.isFinite(height)) return 'Grid height has to be a number.'
+  let minX: number
+  let minY: number
+  let maxX: number
+  let maxY: number
+  if (!bounds || Math.hypot(bounds.maxX - bounds.minX, bounds.maxY - bounds.minY) < 1) {
+    minX = -15
+    minY = -15
+    maxX = 15
+    maxY = 15
+  } else {
+    minX = bounds.minX - spacing * 2
+    minY = bounds.minY - spacing * 2
+    maxX = bounds.maxX + spacing * 2
+    maxY = bounds.maxY + spacing * 2
+  }
+  const startX = Math.floor(minX / spacing) * spacing
+  const startY = Math.floor(minY / spacing) * spacing
+  const endX = Math.ceil(maxX / spacing) * spacing
+  const endY = Math.ceil(maxY / spacing) * spacing
+  const countX = Math.round((endX - startX) / spacing) + 1
+  const countY = Math.round((endY - startY) / spacing) + 1
+  if (countX > 400 || countY > 400) return 'That spacing is too fine for this area. Use a larger spacing.'
+  const dots: GridDot[] = []
+  for (let ix = 0; ix < countX; ix++) {
+    for (let iy = 0; iy < countY; iy++) {
+      dots.push({ x: startX + ix * spacing, y: startY + iy * spacing, z: height })
+    }
+  }
+  return dots
+}
+
+/** Bounds of the housing, the parts and the trace ends. Null when the design is empty. */
+export function designBounds(design: Design): { minX: number; minY: number; maxX: number; maxY: number } | null {
+  const xs: number[] = []
+  const ys: number[] = []
+  if (design.housing) {
+    xs.push(design.housing.x0, design.housing.x1)
+    ys.push(design.housing.y0, design.housing.y1)
+  }
+  for (const part of design.parts) {
+    const [x0, y0, , x1, y1] = partBox(part)
+    xs.push(x0, x1)
+    ys.push(y0, y1)
+  }
+  for (const trace of design.traces) {
+    xs.push(trace.x0, trace.x1)
+    ys.push(trace.y0, trace.y1)
+  }
+  if (xs.length === 0) return null
+  return { minX: Math.min(...xs), minY: Math.min(...ys), maxX: Math.max(...xs), maxY: Math.max(...ys) }
+}
+
+function round2(n: number): string {
+  return n.toFixed(2)
+}
+
+/** Lines for the side readout. Positions are millimetres, and each contact is also given from the housing corner. */
+export function describe(design: Design): string[] {
+  const lines: string[] = []
+  if (!design.housing) {
+    lines.push('No housing yet.')
+  } else {
+    const size = housingSize(design.housing)
+    const h = design.housing
+    lines.push(`Housing ${round2(size.x)} x ${round2(size.y)} x ${round2(size.z)} mm`)
+    lines.push(`  corner (${round2(h.x0)}, ${round2(h.y0)}, ${round2(h.z0)})`)
+  }
+  const corner = design.housing ?? { x0: 0, y0: 0, z0: 0 }
+  design.parts.forEach((part, index) => {
+    const box = partBox(part)
+    const [x0, y0, z0, x1, y1, z1] = box
+    lines.push('')
+    lines.push(`${part.libraryId} ${index + 1}`)
+    lines.push(`  size ${round2(x1 - x0)} x ${round2(y1 - y0)} x ${round2(z1 - z0)} mm`)
+    lines.push(`  bottom Z ${round2(z0)}, top Z ${round2(z1)}, pause layer ${pauseLayerOf(z1)}`)
+    lines.push(`  centre (${round2((x0 + x1) / 2)}, ${round2((y0 + y1) / 2)}, ${round2((z0 + z1) / 2)})`)
+    partContacts(part).forEach((contact, n) => {
+      lines.push(
+        `  contact ${n + 1} (${round2(contact.x)}, ${round2(contact.y)}, ${round2(contact.z)})  dx ${round2(contact.x - corner.x0)} dy ${round2(contact.y - corner.y0)} from the corner`,
+      )
+    })
+  })
+  const contacts = designContacts(design)
+  design.traces.forEach((trace, index) => {
+    lines.push('')
+    lines.push(`Trace ${index + 1} (${round2(trace.x0)}, ${round2(trace.y0)}) to (${round2(trace.x1)}, ${round2(trace.y1)})`)
+    lines.push(`  drawn at Z ${round2(Math.max(trace.z0, trace.z1))}`)
+    const built = traceRecord(trace, contacts)
+    if (built.ok) {
+      const lifted = built.part.place.z > Math.max(trace.z0, trace.z1) + 1e-6
+      lines.push(
+        `  printed top Z ${round2(built.part.place.z)}, pause layer ${built.part.pause_layer}${lifted ? ', lifted one layer above the contact it ends on' : ''}`,
+      )
+    } else {
+      lines.push(`  ${built.error}`)
+    }
+  })
+  design.vias.forEach((via, index) => {
+    lines.push(`Via ${index + 1} (${round2(via.x)}, ${round2(via.y)}, ${round2(via.z)})`)
+  })
+  return lines
+}

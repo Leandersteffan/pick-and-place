@@ -21,6 +21,7 @@ STALE_AFTER_S = 3600
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
+from pipeline.geometry import mesh_bounds  # noqa: E402
 from pipeline.report import bed_offsets  # noqa: E402  (additive, read-only)
 from pipeline.run import run as pipeline_run  # noqa: E402  (unchanged)
 from pipeline.slicer import resolve_orca  # noqa: E402
@@ -57,6 +58,8 @@ class SliceResult:
     duration_s: float
     log_tail: list = field(default_factory=list)
     pipeline_version: str | None = None
+    tray_bounds: tuple | None = None
+    housing_bounds: tuple | None = None
 
 
 def is_busy():
@@ -144,6 +147,11 @@ def slice_project(spec, files):
         gcode = Path(final).read_bytes().decode("utf-8")
         tray_stl = (spec_dir / "tray.stl").read_bytes()
         offsets = bed_offsets(str(spec_dir), written_spec)
+        tray_path = spec_dir / "tray.stl"
+        housing_name = written_spec.get("housing") or spec.get("housing") or "housing.stl"
+        housing_path = spec_dir / housing_name
+        tray_b = mesh_bounds(str(tray_path)) if tray_path.exists() else None
+        housing_b = mesh_bounds(str(housing_path)) if housing_path.exists() else None
         return SliceResult(
             gcode=gcode,
             tray_stl=tray_stl,
@@ -152,6 +160,8 @@ def slice_project(spec, files):
             duration_s=round(time.monotonic() - started, 3),
             log_tail=tracker.tail(200),
             pipeline_version=pipeline_version,
+            tray_bounds=tray_b,
+            housing_bounds=housing_b,
         )
     except Exception as error:
         log.exception("Slice failed at stage %s", tracker.stage)
@@ -160,6 +170,48 @@ def slice_project(spec, files):
         if tmp is not None:
             _rmtree_retry(tmp)
         SLICE_LOCK.release()
+
+
+def write_project_output(result, files, checks):
+    """Write output/ from a successful slice result. Returns error string or None on success.
+
+    Clears DESIGNER/output/ first. If any file is locked (Windows), returns a sentence
+    naming the file without touching output/ any further.
+    """
+    output_dir = DESIGNER / "output"
+    spec_dir = output_dir / "spec"
+
+    first_locked = []
+
+    def _on_rmtree_error(func, path, exc_info):
+        if not first_locked:
+            first_locked.append(path)
+
+    if output_dir.exists():
+        shutil.rmtree(output_dir, onerror=_on_rmtree_error)
+
+    if first_locked:
+        name = Path(first_locked[0]).name
+        return "{0} is open in another program. Close it and slice again.".format(name)
+
+    try:
+        spec_dir.mkdir(parents=True)
+        (spec_dir / "spec.json").write_text(json.dumps(result.spec, indent=2), encoding="utf-8")
+        (spec_dir / "tray.stl").write_bytes(result.tray_stl)
+        for name, data in files.items():
+            (spec_dir / _safe_name(name)).write_bytes(data)
+        (output_dir / "combined_output.gcode").write_text(result.gcode, encoding="utf-8", newline="")
+        log_text = "\n".join(str(line) for line in result.log_tail)
+        (output_dir / "slice_log.txt").write_text(log_text, encoding="utf-8")
+        check_text = "OK" if not checks else "\n".join(checks)
+        (output_dir / "check.txt").write_text(check_text, encoding="utf-8")
+    except PermissionError as exc:
+        name = Path(exc.filename).name if getattr(exc, "filename", None) else "output file"
+        return "{0} could not be written. Close it and slice again.".format(name)
+    except OSError as exc:
+        return "Could not write output/: {0}".format(exc)
+
+    return None
 
 
 try:

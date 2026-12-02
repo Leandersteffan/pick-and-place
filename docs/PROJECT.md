@@ -66,6 +66,8 @@ The C# tray preview is not the tray that is printed. It still has to stay. Every
 6. The pipeline builds `output/spec/tray.stl`, slices the tray and the housing with Orca, shifts the toolpaths back onto the bed when the printer name is a Snapmaker U1, and writes `output/combined_output.gcode`.
 7. On success the button prints `Process Complete. Final G-Code saved in output folder.`
 
+The browser builder's Slice button follows the same pipeline path. It posts the housing and the cutters to `/api/pocket`, then sends the cut housing to `/api/slice` with `write_output=true`. On success the server clears `output/` and writes `combined_output.gcode`, `slice_log.txt`, `spec/spec.json`, `spec/tray.stl`, the housing STL, and every part STL, the same files Rhino Slice writes. It also writes `output/check.txt`: the word OK when the gcode checker finds nothing wrong, or one problem per line. The viewer Regenerate button does not set `write_output` and writes nothing to `output/`.
+
 Run the same job from a terminal, from the `Scripts` folder:
 
 ```text
@@ -130,7 +132,7 @@ Orca's `--slice 0` centers each mesh. After slicing, the shift is the extrusion 
 
 Picks use only that shared nudge. Places, tamps, and prinjection use the nudge plus the housing move.
 
-On a U1 slice, if the housing and the tray overlap in X and the housing's minimum Y is closer than the tray's maximum Y plus 10 mm, the housing gcode and the place moves shift in +Y until the gap is 10 mm. Picks stay on the tray. A printer name that is not a Snapmaker U1 skips this extra Y and also skips the centering shift. The current spec is a U1, so both run. A design can be drawn with the box on top of the tray in Rhino. The printed file still separates them.
+On a U1 slice, unless the housing and the tray are at least 10 mm apart in X, and if the housing's minimum Y is closer than the tray's maximum Y plus 10 mm, the housing gcode and the place moves shift in +Y until the gap is 10 mm. Picks stay on the tray. A printer name that is not a Snapmaker U1 skips this extra Y and also skips the centering shift. The current spec is a U1, so both run. A design can be drawn with the box on top of the tray in Rhino. The printed file still separates them.
 
 ## The printer file
 

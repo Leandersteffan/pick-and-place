@@ -56,6 +56,8 @@ py -3 -m uvicorn pnp_server.app:app --host 127.0.0.1 --port 8765
 
 Without that server the page still shows the print.
 
+The builder inside that page produces the same output files as Rhino Slice. After a successful Slice from the builder, `output/combined_output.gcode`, `output/slice_log.txt`, `output/check.txt`, and the files under `output/spec/` are replaced. The Regenerate button in the viewer does not write to `output/`.
+
 ## The Rhino window
 
 Open `plugin/print_in_place.py`. That file is the window. In Rhino 8, run `ScriptEditor`, open it, and press Run. Grasshopper stays closed. It is not an installed package, and it does not use the old Human UI window.

@@ -2,6 +2,7 @@
 import { useEffect, useRef, type ChangeEvent } from 'react'
 import { useStore } from 'zustand'
 import { downloadBundle } from '../io/exporter'
+import { modeStore } from '../store/modeStore'
 import { projectStore } from '../store/projectStore'
 import { RegenerateButton } from './BackendPanels'
 
@@ -64,6 +65,7 @@ export default function Toolbar() {
   return (
     <header className="app-toolbar">
       <strong>Pick-and-Place Designer</strong>
+      <button type="button" onClick={() => modeStore.getState().showBuilder()}>Builder</button>
       <span className="toolbar-sep" />
       <button type="button" disabled={busy} onClick={() => void projectStore.getState().loadDemo()}>
         Load demo

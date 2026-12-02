@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
-import App from './App';
+import Shell from './Shell';
 import { startAppAutosave } from './autosave/appAutosave';
 import './styles.css';
 
@@ -16,6 +16,6 @@ if (!rootEl) throw new Error('#root element missing from index.html');
 
 createRoot(rootEl).render(
   <StrictMode>
-    <App />
+    <Shell />
   </StrictMode>,
 );

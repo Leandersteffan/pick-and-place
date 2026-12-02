@@ -9,7 +9,9 @@ from fastapi.staticfiles import StaticFiles
 
 from pnp_server.health import router as health_router
 from pnp_server.intersections_api import router as intersections_router
+from pnp_server.pocket_api import router as pocket_router
 from pnp_server.slice_api import router as slice_router
+from pnp_server.tray_api import router as tray_router
 from pnp_server.validation import router as validation_router
 from pnp_server.version import __version__
 
@@ -37,6 +39,8 @@ app.include_router(health_router)
 app.include_router(validation_router)
 app.include_router(intersections_router)
 app.include_router(slice_router)
+app.include_router(pocket_router)
+app.include_router(tray_router)
 
 # API routers are included above this line. The static mount comes last so /api routes win.
 if DIST.is_dir():

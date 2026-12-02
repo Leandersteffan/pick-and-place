@@ -26,6 +26,8 @@ export interface SliceResponse {
   pipeline_version: string | null
   duration_s: number
   log_tail: string
+  checks?: string[]
+  write_error?: string | null
 }
 
 export interface RegenerateFailure {
@@ -44,6 +46,7 @@ export interface RegenerateOptions {
   signal?: AbortSignal
   fetchImpl?: FetchLike
   timeoutMs?: number
+  writeOutput?: boolean
 }
 
 export interface SliceOptions {
@@ -119,6 +122,9 @@ export async function regenerate(project: Project, options: RegenerateOptions = 
   }
   const built = buildSliceForm(project)
   if (!built.ok) return built
+  if (options.writeOutput) {
+    built.form.append('write_output', 'true')
+  }
 
   const controller = new AbortController()
   let timedOut = false

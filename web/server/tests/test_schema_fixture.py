@@ -13,7 +13,7 @@ from jsonschema import Draft202012Validator
 
 from pnp_server.validation import validate_spec
 
-EXPORTER = "Scripts/Py3-261103_1b2fe.py"
+EXPORTER = "Scripts/Py3-261124_1b2fe.py"
 PART_BRANCHES = ("tracePart", "plugPart", "componentPart")
 
 

@@ -110,7 +110,7 @@ def housing_clearance(tray_bounds, model_bounds, gap=10.0):
     """How far to move the housing in +Y so it clears the tray."""
     if not tray_bounds or not model_bounds:
         return 0.0
-    x_apart = model_bounds[2] < tray_bounds[0] or tray_bounds[2] < model_bounds[0]
+    x_apart = model_bounds[2] + gap <= tray_bounds[0] or tray_bounds[2] + gap <= model_bounds[0]
     if x_apart:
         return 0.0
     needed = tray_bounds[3] + gap - model_bounds[1]

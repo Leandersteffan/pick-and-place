@@ -9,7 +9,7 @@ import schema from '../../../schema/spec.v1.schema.json';
 // `?raw` import is denied. The app has no @types/node, so node:fs is loaded
 // through an untyped dynamic import with a minimal local type.
 type NodeFs = { readFileSync(path: URL, encoding: 'utf8'): string };
-const EXPORTER_URL = new URL('../../../../Scripts/Py3-261103_1b2fe.py', import.meta.url);
+const EXPORTER_URL = new URL('../../../../Scripts/Py3-261124_1b2fe.py', import.meta.url);
 let exporter = '';
 
 beforeAll(async () => {
