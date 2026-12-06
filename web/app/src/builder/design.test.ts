@@ -3,19 +3,30 @@ import { validateSpec } from '../schema/validate'
 import { builderStore } from './builderStore'
 import { compileProject } from './compileProject'
 import {
+  bodySize,
   compileSpec,
   componentRecord,
   gridDots,
   housingFromCorners,
+  maxRadius,
   nearestContact,
   orthoPoint,
   partContacts,
+  setBodyCorner,
+  setBodySize,
   snapHeight,
   traceRecord,
+  type Body,
   type Placement,
 } from './design'
+import { bodyStl, meshBounds, meshVolume } from './slice'
+import { readStl } from '../io/stl'
 
 const sequin: Placement = { id: 's', libraryId: 'Sequin', x: 10, y: 6, z: 0 }
+
+function body(x0: number, y0: number, z0: number, x1: number, y1: number, z1: number, radius = 0, id = 'h'): Body {
+  return { id, x0, y0, z0, x1, y1, z1, radius }
+}
 
 describe('builder design', () => {
   it('matches the plugin trace record for a sequin', () => {
@@ -65,7 +76,8 @@ describe('builder design', () => {
 
   it('compiles a valid spec and keeps the trace before the part', () => {
     const compiled = compileSpec({
-      housing: { x0: 0, y0: 0, z0: 0, x1: 20, y1: 12, z1: 3 },
+      bodies: [body(0, 0, 0, 20, 12, 3)],
+      groups: [],
       parts: [sequin],
       traces: [
         {
@@ -86,7 +98,8 @@ describe('builder design', () => {
     expect(compiled.spec.parts[1].type === 'pcb' && compiled.spec.parts[1].mesh).toBe('part-1.stl')
     expect(compiled.spec.use_trace_braid).toBe(false)
     const project = compileProject({
-      housing: { x0: 0, y0: 0, z0: 0, x1: 20, y1: 12, z1: 3 },
+      bodies: [body(0, 0, 0, 20, 12, 3)],
+      groups: [],
       parts: [sequin],
       traces: [],
       vias: [],
@@ -114,26 +127,86 @@ describe('builder design', () => {
     expect(snapHeight(0.01)).toBe(0.2)
   })
 
-  it('takes three clicks for a housing, and a second housing replaces the first', () => {
+  it('adds a body on every Draw housing, so a second body does not delete the first', () => {
     const s = builderStore.getState
     s().clear()
     s().setTool('housing')
     s().clickHousing(0, 0)
     s().clickHousing(20, 12)
-    expect(s().housing).toBeNull()
+    expect(s().bodies).toHaveLength(0)
     s().finishHousing(3)
-    expect(s().housing).toEqual({ x0: 0, y0: 0, z0: 0, x1: 20, y1: 12, z1: 3 })
+    expect(s().bodies).toHaveLength(1)
+    expect(s().bodies[0]).toMatchObject({ x0: 0, y0: 0, z0: 0, x1: 20, y1: 12, z1: 3, radius: 0 })
     expect(s().tool).toBe('select')
     s().setTool('housing')
     s().clickHousing(5, 5)
     s().clickHousing(15, 25)
     s().finishHousing(1.6)
-    expect(s().housing).toEqual({ x0: 5, y0: 5, z0: 0, x1: 15, y1: 25, z1: 1.6 })
+    expect(s().bodies).toHaveLength(2)
+    expect(s().bodies[0]).toMatchObject({ x1: 20 })
+    expect(s().bodies[1]).toMatchObject({ x0: 5, y0: 5, x1: 15, y1: 25, z1: 1.6 })
     s().makeHousing()
-    expect(s().housing?.x1).toBe(20)
+    expect(s().bodies).toHaveLength(3)
     s().undo()
-    expect(s().housing?.z1).toBe(1.6)
+    expect(s().bodies).toHaveLength(2)
     s().clear()
+  })
+
+  it('moves a housing body in Z, and keeps the other bodies in place', () => {
+    const s = builderStore.getState
+    s().clear()
+    s().makeHousing()
+    s().makeHousing()
+    const [first, second] = s().bodies
+    s().select({ kind: 'body', id: first.id })
+    s().moveSelection(1, 2, 0.6)
+    expect(s().bodies[0]).toMatchObject({ x0: 1, y0: 2, z0: 0.6, z1: 3.6 })
+    expect(s().bodies[1].z0).toBe(second.z0)
+    s().clear()
+  })
+
+  it('sets a body corner and size to the exact numbers typed', () => {
+    const edited = setBodySize(setBodyCorner(body(0, 0, 0, 20, 12, 3), 'z', 1.5), 'x', 7.25)
+    expect(edited.z0).toBe(1.5)
+    expect(edited.z1).toBe(4.5)
+    expect(edited.x0).toBe(0)
+    expect(edited.x1).toBe(7.25)
+    expect(bodySize(edited).x).toBe(7.25)
+  })
+
+  it('groups bodies so a move shifts every member, and an ungrouped move does not', () => {
+    const s = builderStore.getState
+    s().clear()
+    s().makeHousing()
+    s().makeHousing()
+    const [a, b] = s().bodies
+    s().select({ kind: 'body', id: a.id })
+    s().select({ kind: 'body', id: b.id }, true)
+    s().group()
+    s().select({ kind: 'body', id: a.id })
+    s().moveSelection(5, 0, 0)
+    expect(s().bodies[0].x0).toBe(a.x0 + 5)
+    expect(s().bodies[1].x0).toBe(b.x0 + 5)
+    s().select({ kind: 'body', id: a.id })
+    s().ungroup()
+    s().moveSelection(5, 0, 0)
+    expect(s().bodies[0].x0).toBe(a.x0 + 10)
+    expect(s().bodies[1].x0).toBe(b.x0 + 5)
+    s().clear()
+  })
+
+  it('rounds a box by a corner radius, keeping the bounds and losing volume', () => {
+    const sharp = body(0, 0, 0, 10, 10, 2)
+    const rounded = { ...sharp, radius: 3 }
+    expect(rounded.radius).toBeLessThanOrEqual(maxRadius(rounded))
+    const sharpMesh = readStl(bodyStl(sharp)).positions
+    const roundedMesh = readStl(bodyStl(rounded)).positions
+    const a = meshBounds(sharpMesh)
+    const c = meshBounds(roundedMesh)
+    expect(c.min).toEqual(a.min)
+    expect(c.max).toEqual(a.max)
+    expect(meshVolume(roundedMesh)).toBeLessThan(meshVolume(sharpMesh))
+    expect(meshVolume(roundedMesh)).toBeGreaterThan(0)
   })
 
   it('moves a part and its traces up one layer together, and the trace follows the contacts', () => {
@@ -180,9 +253,9 @@ describe('builder design', () => {
   it('undoes a housing', () => {
     builderStore.getState().clear()
     builderStore.getState().makeHousing()
-    expect(builderStore.getState().housing?.x1).toBe(20)
+    expect(builderStore.getState().bodies[0]?.x1).toBe(20)
     builderStore.getState().undo()
-    expect(builderStore.getState().housing).toBeNull()
+    expect(builderStore.getState().bodies).toHaveLength(0)
     builderStore.getState().clear()
   })
 })

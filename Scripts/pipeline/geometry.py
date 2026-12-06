@@ -1,5 +1,6 @@
 """Mesh measurements and the bed shift. STL and 3MF, no Rhino."""
 
+import math
 import os
 import re
 import zipfile
@@ -188,6 +189,160 @@ def rewrite_bed_mesh(path, bounds, shift):
         return
     with open(path, "w", encoding="utf-8", newline="") as handle:
         handle.writelines(lines)
+
+
+_MOTION_WORD = re.compile(r"([XYIJ])(-?(?:\d+\.?\d*|\.\d+))")
+_YAW_MARGIN = 0.4
+
+
+def _fmt_num(value):
+    text = "{:.3f}".format(value).rstrip("0").rstrip(".")
+    if text in ("", "-", "-0"):
+        return "0"
+    return text
+
+
+def _rotate_xy(x, y, angle, center):
+    radians = math.radians(angle)
+    cosine = math.cos(radians)
+    sine = math.sin(radians)
+    dx = x - center[0]
+    dy = y - center[1]
+    return (center[0] + cosine * dx - sine * dy, center[1] + sine * dx + cosine * dy)
+
+
+def _layer_span(lines):
+    start = next((i for i, line in enumerate(lines) if line.startswith(";LAYER_CHANGE")), None)
+    if start is None:
+        return None
+    end = next((i for i in range(start, len(lines)) if lines[i].startswith(";TYPE:Custom")), len(lines))
+    return start, end
+
+
+def _layer_extrusions(lines):
+    span = _layer_span(lines)
+    if span is None:
+        return []
+    points = []
+    x = y = None
+    for line in lines[span[0]:span[1]]:
+        body = line.split(";", 1)[0]
+        if not re.match(r"\s*[Gg]0*([0-3])(?!\d)", body):
+            continue
+        words = {key: float(value) for key, value in _MOTION_WORD.findall(body)}
+        if "X" in words:
+            x = words["X"]
+        if "Y" in words:
+            y = words["Y"]
+        extruding = re.search(r"\bE(-?(?:\d+\.?\d*|\.\d+))", body)
+        if extruding and float(extruding.group(1)) > 0 and x is not None and y is not None and ("X" in words or "Y" in words):
+            points.append((x, y))
+    return points
+
+
+def _sample(items, limit):
+    if len(items) <= limit:
+        return items
+    step = len(items) / float(limit)
+    return [items[int(i * step)] for i in range(limit)]
+
+
+def yaw_to_mesh(mesh_path, gcode_path):
+    """Degrees to turn the sliced toolpath about its centre so it sits on the mesh.
+
+    Orca sometimes sets a wide tray down turned by a right angle. The later shift
+    only slides the toolpath, so the plastic has to be turned back first. Zero
+    means it already matches.
+    """
+    mesh_points = list({(round(item[0], 3), round(item[1], 3)) for item in _vertices(mesh_path)})
+    centre = mesh_center(mesh_path)
+    if len(mesh_points) < 3 or centre is None:
+        return 0
+    with open(gcode_path, "r", encoding="utf-8", errors="replace") as handle:
+        printed = _layer_extrusions(handle.readlines())
+    if len(printed) < 4:
+        return 0
+    printed_centre = (
+        (min(item[0] for item in printed) + max(item[0] for item in printed)) / 2.0,
+        (min(item[1] for item in printed) + max(item[1] for item in printed)) / 2.0,
+    )
+    mesh_points = _sample(mesh_points, 200)
+    printed = _sample(printed, 800)
+
+    def score(angle):
+        moved = [_rotate_xy(item[0], item[1], angle, printed_centre) for item in printed]
+        moved = [(item[0] - printed_centre[0] + centre[0], item[1] - printed_centre[1] + centre[1]) for item in moved]
+        total = 0.0
+        for vertex in mesh_points:
+            best = min((vertex[0] - item[0]) ** 2 + (vertex[1] - item[1]) ** 2 for item in moved)
+            total += best ** 0.5
+        return total / len(mesh_points)
+
+    scores = {angle: score(angle) for angle in (0, 90, 180, 270)}
+    best = min(scores, key=scores.get)
+    if best != 0 and scores[best] + _YAW_MARGIN < scores[0]:
+        return best
+    return 0
+
+
+def _set_word(line, axis, value, present):
+    text = axis + _fmt_num(value)
+    if present:
+        return re.sub(axis + r"-?(?:\d+\.?\d*|\.\d+)", text, line, count=1)
+    return re.sub(r"^(\s*[Gg]\d+\.?\d*)", lambda match: match.group(1) + " " + text, line, count=1)
+
+
+def _rotate_move_line(line, angle, center, position):
+    ending = ""
+    body = line
+    if body.endswith("\r\n"):
+        body = body[:-2]
+        ending = "\r\n"
+    elif body.endswith("\n"):
+        body = body[:-1]
+        ending = "\n"
+    code = body.split(";", 1)[0]
+    if not re.match(r"\s*[Gg]0*([0-3])(?!\d)", code):
+        return line, position
+    words = {key: float(value) for key, value in _MOTION_WORD.findall(code)}
+    x = words.get("X", position[0])
+    y = words.get("Y", position[1])
+    moved = "X" in words or "Y" in words
+    updated = (x, y) if x is not None and y is not None else position
+    if not moved or x is None or y is None:
+        return line, updated
+    nx, ny = _rotate_xy(x, y, angle, center)
+    body = _set_word(body, "X", nx, "X" in words)
+    body = _set_word(body, "Y", ny, "Y" in words)
+    if "I" in words or "J" in words:
+        ix, iy = _rotate_xy(words.get("I", 0.0), words.get("J", 0.0), angle, (0.0, 0.0))
+        if "I" in words:
+            body = _set_word(body, "I", ix, True)
+        if "J" in words:
+            body = _set_word(body, "J", iy, True)
+    return body + ending, updated
+
+
+def straighten_sliced_mesh(mesh_path, gcode_path):
+    """Turn Orca's toolpath back onto the mesh. Returns the degrees applied."""
+    angle = yaw_to_mesh(mesh_path, gcode_path)
+    if angle == 0:
+        return 0
+    with open(gcode_path, "r", encoding="utf-8", errors="replace") as handle:
+        lines = handle.readlines()
+    points = _layer_extrusions(lines)
+    center = (
+        (min(item[0] for item in points) + max(item[0] for item in points)) / 2.0,
+        (min(item[1] for item in points) + max(item[1] for item in points)) / 2.0,
+    )
+    span = _layer_span(lines)
+    position = (None, None)
+    for index in range(span[0], span[1]):
+        lines[index], position = _rotate_move_line(lines[index], angle, center, position)
+    with open(gcode_path, "w", encoding="utf-8", newline="") as handle:
+        handle.writelines(lines)
+    print("Turned the sliced toolpath {0} degrees so it matches the mesh.".format(angle))
+    return angle
 
 
 def shift_layer_moves(path, shift):

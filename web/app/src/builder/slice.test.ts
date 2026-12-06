@@ -11,7 +11,8 @@ function jsonResponse(status: number, body: unknown): Response {
 // Minimal design: one trace, housing, no parts. compileProject needs no library
 // mesh files for this, so the test runs without file I/O.
 const design: Design = {
-  housing: { x0: 0, y0: 0, z0: 0, x1: 20, y1: 12, z1: 3 },
+  bodies: [{ id: 'h', x0: 0, y0: 0, z0: 0, x1: 20, y1: 12, z1: 3, radius: 0 }],
+  groups: [],
   parts: [],
   traces: [{ id: 't', x0: 1, y0: 6, z0: 1.8, x1: 10, y1: 6, z1: 1.8 }],
   vias: [],

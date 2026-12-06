@@ -5,9 +5,32 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from pnp_server.app import app
-from pnp_server.pocket_api import cut
+from pnp_server.pocket_api import cut, union
 
 MESHES = Path(__file__).resolve().parents[2] / "app" / "src" / "builder" / "meshes"
+
+
+def read_tris(raw):
+    count = struct.unpack_from("<I", raw, 80)[0]
+    tris = []
+    for index in range(count):
+        base = 84 + index * 50 + 12
+        tris.append([struct.unpack_from("<3f", raw, base + corner * 12) for corner in range(3)])
+    return tris
+
+
+def mesh_volume(tris):
+    total = 0.0
+    for a, b, c in tris:
+        total += (a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0])) / 6.0
+    return abs(total)
+
+
+def mesh_bounds(tris):
+    points = [point for tri in tris for point in tri]
+    low = [min(point[axis] for point in points) for axis in range(3)]
+    high = [max(point[axis] for point in points) for axis in range(3)]
+    return low, high
 
 
 def box_stl(x0, y0, z0, x1, y1, z1):
@@ -49,6 +72,16 @@ def test_two_separate_housings_stay_one_body_with_both_pieces():
     )
     assert abs(before - 1080) < 0.01
     assert before - after > 8
+
+
+def test_union_of_two_touching_boxes_has_combined_bounds_and_summed_volume():
+    lower = box_stl(0, 0, 0, 4, 4, 1)
+    upper = box_stl(0, 0, 1, 4, 4, 2)
+    tris = read_tris(union([("lower.stl", lower), ("upper.stl", upper)]))
+    assert abs(mesh_volume(tris) - 32) < 0.01
+    low, high = mesh_bounds(tris)
+    assert all(abs(a - b) < 1e-4 for a, b in zip(low, [0, 0, 0]))
+    assert all(abs(a - b) < 1e-4 for a, b in zip(high, [4, 4, 2]))
 
 
 def test_endpoint_refuses_a_cut_that_misses():

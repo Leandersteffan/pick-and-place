@@ -75,6 +75,17 @@ def _binary_stl(solid):
     return bytes(out)
 
 
+def union(meshes):
+    """meshes is a list of (name, bytes). Returns the one closed solid as STL bytes."""
+    body = None
+    for name, raw in meshes:
+        solid = _solid(raw, name)
+        body = solid if body is None else body + solid
+    if body is None or body.is_empty():
+        raise PocketError(422, "There was nothing to union.")
+    return _binary_stl(body)
+
+
 def cut(housings, cutters):
     """housings and cutters are lists of (name, bytes). Returns (stl bytes, volume before, volume after)."""
     body = None
@@ -127,3 +138,21 @@ async def pocket_endpoint(request: Request):
         "volume_before": round(before, 4),
         "volume_after": round(after, 4),
     }
+
+
+@router.post("/api/union")
+async def union_endpoint(request: Request):
+    try:
+        form = await request.form()
+    except Exception as error:
+        return JSONResponse(status_code=400, content={"detail": "request must be multipart/form-data: {0}".format(error)})
+    try:
+        meshes = await _files(form, "meshes")
+        if not meshes:
+            raise PocketError(400, "Upload at least one mesh.")
+        stl = await run_in_threadpool(union, meshes)
+    except PocketError as error:
+        return JSONResponse(status_code=error.status, content={"detail": error.message})
+    finally:
+        await form.close()
+    return {"mesh_stl_b64": base64.b64encode(stl).decode("ascii")}

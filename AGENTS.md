@@ -8,7 +8,7 @@ Editing this file does not put anyone on GitHub. A contributor appears only when
 
 The printer builds an object that is already assembled. It prints a housing, pauses, picks traces and components off a tray, and places them into the housing. A trace and an LED are different moves. The successful glowing print was made when tray, slicing, and the printer file all still lived inside Grasshopper. That state is tag `v1`.
 
-Rhino still designs the part. The tray, the slicing, and the one printer file are built by `Scripts/pipeline`. A local page under `web/` loads a finished project, including `combined_output.gcode`, and shows the housing, the tray, and the toolpath. The page was added in `32af4c1`. Current `main` includes the pocket cut, on top of the window in `b58037e`. No new tag. Open `plugin/print_in_place.py`. It does not replace Rhino, and it does not send a print. The page also has a builder, described under The browser builder. From `web/app`, run `npm install` and `npm run dev`, open http://127.0.0.1:5173, and press Load demo. The demo is `web/fixtures/demo-v1/`. Regenerating a slice from that page needs a second process, from `web/server`: `py -3 -m uvicorn pnp_server.app:app --host 127.0.0.1 --port 8765`. The page still shows the print when that server is down. The spec contract is still `spec.json`. The schema that describes that file as Slice writes it today is `web/schema/spec.v1.schema.json`. Do not rename or remove spec fields.
+Rhino still designs the part. The tray, the slicing, and the one printer file are built by `Scripts/pipeline`. A local page under `web/` loads a finished project, including `combined_output.gcode`, and shows the housing, the tray, and the toolpath. The page was added in `32af4c1`. Current `main` includes the pocket cut, on top of the window in `b58037e`. No new tag. Open `plugin/print_in_place.py`. It does not replace Rhino, and it does not send a print. The page also has a builder, described under The browser builder. From `web/app`, run `npm install` and `npm run dev`, open http://127.0.0.1:5173, and press Load demo. The demo is `web/fixtures/demo-v1/`. Regenerating a slice from that page needs a second process, from `web/server`. On Windows: `.venv\Scripts\python.exe -m uvicorn pnp_server.app:app --host 127.0.0.1 --port 8765`. On a Mac: `.venv/bin/python -m uvicorn pnp_server.app:app --host 127.0.0.1 --port 8765`. The page still shows the print when that server is down. The spec contract is still `spec.json`. The schema that describes that file as Slice writes it today is `web/schema/spec.v1.schema.json`. Do not rename or remove spec fields.
 
 ## Folders and repositories
 
@@ -73,7 +73,7 @@ U1 machine profile is the file named by `orca_machine` in `machine.json`. Proces
 
 Slicing is that Orca call for every printer name. The name still chooses the wipe, the retract, and the bed correction. A Snapmaker U1 name runs the centering shift, the 10 mm housing gap, Klipper, and copies Orca's own start. Any other name, including `prusa xl` and `prusa mini`, skips that shift and wraps the Orca gcode with `resources/gcode_snippets/` (`XL_` or `MINI_` preamble and end). Those snippets are not a slicer.
 
-Orca's `--slice 0` centers each mesh on the bed. After slicing, the shift is the extrusion center minus the mesh center. Only layer moves from the first `;LAYER_CHANGE` until the next `;TYPE:Custom` are shifted. Startup prime is not shifted. Arcs shift X and Y only, not I and J. A `G92` match must not swallow a `G2`. One shared bed nudge is applied to both files. The bed mesh line is rewritten from the housing bounds after that nudge.
+Orca's `--slice 0` centers each mesh on the bed. Orca may also set the tray down turned by a right angle. Before the shift, the pipeline turns that toolpath back so the plastic matches the mesh, and the 10 mm gap is measured on those meshes. That turn rotates arc offsets as well. After slicing, the shift is the extrusion center minus the mesh center. Only layer moves from the first `;LAYER_CHANGE` until the next `;TYPE:Custom` are shifted. Startup prime is not shifted. Arcs shift X and Y only, not I and J. A `G92` match must not swallow a `G2`. One shared bed nudge is applied to both files. The bed mesh line is rewritten from the housing bounds after that nudge.
 
 ## Tray
 
@@ -126,7 +126,7 @@ Generate tray writes the tray mesh on the Tray layer and draws the print bed on 
 
 ## The browser builder
 
-`web/app/src/builder/` brings the plugin window into the page. Press Builder in the viewer toolbar. It designs and slices. It does not send a print. The tools are Make housing, Draw housing, Draw trace, Add via, Select, one button per library part (Sequin, Xiao, WS2812b, Flora, CR2032), Grid mm, Height mm, Show grid, Undo, Redo, Delete, Clear, Generate tray, Remove tray, Slice, and Viewer. Each library part has a body mesh and a Subtract mesh in `src/builder/meshes/`, made by `web/app/scripts/library_meshes.py`. Select works like Rhino: click, a window from left to right takes what is fully inside, a window from right to left takes what it touches, and a drag moves the selection. Right drag orbits. Middle drag, or Shift and right drag, pans. Trace numbers match the plugin: width 2.8, height 0.2, pause layer round(Z / 0.2) + 1, ends extended by width / 2 + 0.15, the 0.5 mm contact lift, and a type 3 tamp on each contact under the trace. The construction grid has 1 mm minor and 10 mm major lines and reaches into negative coordinates. The viewer's bed grid stays at 10 mm.
+`web/app/src/builder/` brings the plugin window into the page. Press Builder in the viewer toolbar. It designs and slices. It does not send a print. Both the builder and Make module place many bodies, where a body is a box with a corner radius. They show each body's exact position and size as editable fields, move a body by typed millimetres including Z, group bodies so they move together, and round a body by its corner radius. The main builder unions its bodies into the one housing, where one sharp body stays a plain box and disjoint bodies are one housing, and Make module settles its bodies together and unions two or more, or any rounded one, into the saved part. The tools are Make housing, Draw housing, Draw trace, Add via, Select, one button per library part (Sequin, Xiao, WS2812b, Flora, CR2032), Grid mm, Height mm, Show grid, Undo, Redo, Delete, Clear, Generate tray, Remove tray, Slice, Make module, and Viewer. Make module draws a new part: a body from two corners and a height, then contact points clicked onto a body top, so a trace is printed 0.2 mm above that face. Undo and redo arrows sit at the front of both toolbars, and Make module has Select. Save stores it in the browser under a name, and it appears beside the built-in parts. Traces snap to its contacts. Slice cuts that body out of the housing. Export and Import part move it as one JSON file. Each library part has a body mesh and a Subtract mesh in `src/builder/meshes/`, made by `web/app/scripts/library_meshes.py`. Select works like Rhino: click, a window from left to right takes what is fully inside, a window from right to left takes what it touches, and a drag moves the selection. Right drag orbits. Middle drag, or Shift and right drag, pans. Trace numbers match the plugin: width 2.8, height 0.2, pause layer round(Z / 0.2) + 1, ends extended by width / 2 + 0.15, the 0.5 mm contact lift, and a type 3 tamp on each contact under the trace. The construction grid has 1 mm minor and 10 mm major lines and reaches into negative coordinates. The viewer's bed grid stays at 10 mm.
 
 Generate tray posts the spec and the part meshes to `/api/tray` (`pnp_server/tray_api.py`). It runs `traygen.write_tray` and returns the tray and the `housing_clearance`. The preview moves the tray in -Y by that clearance. The housing stays where it was drawn. Remove tray deletes the preview. Slice cuts the trace grooves and each part's Subtract solid out of the housing through `/api/pocket` (`pnp_server/pocket_api.py`, `manifold3d`, every cutter scaled by 1.001, refused when the volume does not drop), then slices as described under How a slice works. After a slice the viewer opens in Bed space, where the tray and the housing sit where they print. Design space draws the tray at the origin, on top of the housing. That is not the printed layout.
 
@@ -154,3 +154,38 @@ The newest C# is the Grasshopper designer: traces, the grid, pause layers, and t
 - On 18 Nov 2026 the ghx was saved over `Designer export life.gh`, and Slice wrote a printer file. After changing the newest Py3 file, both files have to carry the same script. Opening a file from `Backups/` can restore an older script. The housing must be a closed solid on layer `Default`.
 - `machine.json` is local. Oliver opened the project on a Mac on 17 Nov 2026 and the slice ran. He had not installed the Human UI build for Mac, so the movable window did not appear. The printer pin is not fed by that window. An empty printer name becomes `snapmaker u1`. A file whose `platform` is `mac` is rejected on this Windows machine, which is the check that exists here. The same reader accepts a mac file when the computer is a Mac.
 - The movable window is Human UI 0.8.10, which is the Windows build. The Paths component in the ghx has no inputs. It finds the Designer folder from the document and reads Orca from `machine.json`. Its outputs still build the component buttons and the bed files. The package-manager build does not open that window on a Mac. The test build `human-ui-0.9.43-rh8_27-any.yak` was not installed for the 17 Nov open. The path code does not search Program Files.
+
+## Virtual environment
+
+The web server and the tests run in a `.venv` at the project root. Create it once and install the pinned requirements.
+
+On Windows:
+
+```text
+py -3 -m venv .venv
+.venv\Scripts\activate
+pip install -r web/server/requirements-dev.txt
+```
+
+On a Mac:
+
+```text
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r web/server/requirements-dev.txt
+```
+
+Start the server from `web/server` on Windows: `.venv\Scripts\python.exe -m uvicorn pnp_server.app:app --host 127.0.0.1 --port 8765`. On a Mac: `.venv/bin/python -m uvicorn pnp_server.app:app --host 127.0.0.1 --port 8765`.
+
+`machine.json` is unchanged. Its python line can later point at `.venv\Scripts\python.exe` on Windows or `.venv/bin/python` on a Mac, and until then Rhino keeps the Python it has. UV was considered as the package manager and set aside for a later look.
+
+## Open work, from the meeting on 2 Dec 2026
+
+The meeting was 16:30 to 16:43. These are the tasks that were spoken. The same evening, after the meeting, a builder slice was checked: the tray and the housing were 10.4 mm apart, the viewer opened in bed space, and `output/check.txt` said OK. The two placement complaints from the meeting are that check.
+
+- Test on the machine, make more demos, and do an actual print. The first builder print, on 30 Nov, half worked: the part sat in the tray. The rest of that print (pocket, places, traces, tamps) is still to look at. That work waits because there is no printer access.
+- Make the current product solid before the module builder. The tray distance and a part that landed in a different place in the sliced model than where it was placed were the known faults. Both were checked the same evening.
+- Module mode: done. Make module draws a body and contact points, saves the part in the browser under a name, and lists it beside the built-in parts. Traces snap to its contacts, and Slice cuts the body out of the housing. Export and Import part use one JSON file.
+- Virtual environment: done. The requirements are pinned in `web/server/requirements.txt` and `web/server/requirements-dev.txt`. UV was considered and not used.
+- Send an update before next week's meeting. CC `hci-ps-ws-2026@lists.myhpi.de` only if the others are using the list. Someone else suggested the list. Baudisch was fine with it, and it is optional.
+- Spoken, and not taken on: a live view of the printer in its own mode, and driving the printer from the page by sending the file in lines or sections so a failed pick can be corrected. The page does not send a print. Do not build either unless asked.

@@ -21,7 +21,8 @@ const [left, right] = partContacts(sequin)
 const FAR_Y = 21.141582
 
 export const RHINO_DESIGN: Design = {
-  housing: { x0: 5.809, y0: 10.4608, z0: 0, x1: 17.3661, y1: 17.9647, z1: 3.0658 },
+  bodies: [{ id: 'h', x0: 5.809, y0: 10.4608, z0: 0, x1: 17.3661, y1: 17.9647, z1: 3.0658, radius: 0 }],
+  groups: [],
   parts: [sequin],
   traces: [
     { id: 't1', x0: right.x, y0: right.y, z0: right.z, x1: right.x, y1: FAR_Y, z1: right.z },

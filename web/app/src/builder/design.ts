@@ -4,12 +4,13 @@
 // 0.5 mm lifts the trace, and a contact under the trace becomes a type-3 tamp.
 import { roundHalfEven, TRACE_HEIGHT, TRACE_SIDE_OFFSET, TRACE_WIDTH } from '../editor/commands'
 import type { ComponentPart, Spec, TracePart, Vec3 } from '../model/spec'
-import { libraryPart, type LibraryId } from './library'
+import { libraryPart } from './library'
 
 export const SNAP_MM = 3
 export const ANGLE_LIMIT = 0.01
 export const STOCK_HOUSING = { x0: 0, y0: 0, z0: 0, x1: 20, y1: 12, z1: 3 }
 
+/** A drawn box, before it is given an id and a radius. The base sits on Z = 0. */
 export interface Housing {
   x0: number
   y0: number
@@ -19,9 +20,22 @@ export interface Housing {
   z1: number
 }
 
+/** A box body with a corner radius in millimetres. Radius 0 is a sharp box. */
+export interface Body extends Housing {
+  id: string
+  radius: number
+}
+
+/** A binding of bodies on one screen. Moving one member moves them all. */
+export interface Group {
+  id: string
+  members: string[]
+}
+
 export interface Placement {
   id: string
-  libraryId: LibraryId
+  /** A built-in LibraryId, or a saved module's name. */
+  libraryId: string
   /** World position of the part origin: the settled centre, and the height its bottom is lifted by. */
   x: number
   y: number
@@ -46,23 +60,125 @@ export interface Via {
 }
 
 export interface Design {
-  housing: Housing | null
+  bodies: Body[]
+  groups: Group[]
   parts: Placement[]
   traces: TraceEnds[]
   vias: Via[]
 }
 
-export function housingCenter(housing: Housing | null): { x: number; y: number } {
-  if (!housing) return { x: 0, y: 0 }
-  return { x: (housing.x0 + housing.x1) / 2, y: (housing.y0 + housing.y1) / 2 }
+export interface Bounds {
+  minX: number
+  minY: number
+  minZ: number
+  maxX: number
+  maxY: number
+  maxZ: number
 }
 
-export function housingSize(housing: Housing): Vec3 {
+export function bodySize(body: Housing): Vec3 {
   return {
-    x: Math.abs(housing.x1 - housing.x0),
-    y: Math.abs(housing.y1 - housing.y0),
-    z: Math.abs(housing.z1 - housing.z0),
+    x: Math.abs(body.x1 - body.x0),
+    y: Math.abs(body.y1 - body.y0),
+    z: Math.abs(body.z1 - body.z0),
   }
+}
+
+/** A corner radius cannot pass half the shorter base side. */
+export function maxRadius(body: Housing): number {
+  const size = bodySize(body)
+  return Math.min(size.x, size.y) / 2
+}
+
+export function clampRadius(body: Housing, radius: number): number {
+  if (!Number.isFinite(radius) || radius <= 0) return 0
+  return Math.min(radius, maxRadius(body))
+}
+
+/** The box of every body together, or null when there are none. */
+export function bodiesBounds(bodies: readonly Housing[]): Bounds | null {
+  if (bodies.length === 0) return null
+  let minX = Infinity
+  let minY = Infinity
+  let minZ = Infinity
+  let maxX = -Infinity
+  let maxY = -Infinity
+  let maxZ = -Infinity
+  for (const b of bodies) {
+    minX = Math.min(minX, b.x0, b.x1)
+    minY = Math.min(minY, b.y0, b.y1)
+    minZ = Math.min(minZ, b.z0, b.z1)
+    maxX = Math.max(maxX, b.x0, b.x1)
+    maxY = Math.max(maxY, b.y0, b.y1)
+    maxZ = Math.max(maxZ, b.z0, b.z1)
+  }
+  return { minX, minY, minZ, maxX, maxY, maxZ }
+}
+
+export function bodiesCenter(bodies: readonly Housing[]): { x: number; y: number } {
+  const b = bodiesBounds(bodies)
+  if (!b) return { x: 0, y: 0 }
+  return { x: (b.minX + b.maxX) / 2, y: (b.minY + b.maxY) / 2 }
+}
+
+let bodySeq = 0
+export function nextBodyId(): string {
+  bodySeq += 1
+  return `body-${bodySeq}`
+}
+
+/** Grows a drawn box into a sharp body with a fresh id. */
+export function bodyFromHousing(housing: Housing, id = nextBodyId()): Body {
+  return { id, x0: housing.x0, y0: housing.y0, z0: housing.z0, x1: housing.x1, y1: housing.y1, z1: housing.z1, radius: 0 }
+}
+
+/** Every body id bound to the given ones through the groups. */
+export function groupMates(ids: readonly string[], groups: readonly Group[]): Set<string> {
+  const out = new Set(ids)
+  let changed = true
+  while (changed) {
+    changed = false
+    for (const group of groups) {
+      if (!group.members.some((member) => out.has(member))) continue
+      for (const member of group.members) {
+        if (!out.has(member)) {
+          out.add(member)
+          changed = true
+        }
+      }
+    }
+  }
+  return out
+}
+
+/** Moves the chosen bodies by a delta, leaving the rest alone. */
+export function moveBodies(bodies: readonly Body[], chosen: ReadonlySet<string>, dx: number, dy: number, dz: number): Body[] {
+  return bodies.map((body) =>
+    chosen.has(body.id)
+      ? { ...body, x0: body.x0 + dx, x1: body.x1 + dx, y0: body.y0 + dy, y1: body.y1 + dy, z0: body.z0 + dz, z1: body.z1 + dz }
+      : body,
+  )
+}
+
+/** Puts the minimum corner on one axis, keeping the body's size. */
+export function setBodyCorner(body: Body, axis: 'x' | 'y' | 'z', value: number): Body {
+  if (!Number.isFinite(value)) return body
+  const size = bodySize(body)
+  if (axis === 'x') return { ...body, x0: value, x1: value + size.x }
+  if (axis === 'y') return { ...body, y0: value, y1: value + size.y }
+  return { ...body, z0: value, z1: value + size.z }
+}
+
+/** Sets a body's size on one axis, keeping the minimum corner, growing toward the maximum. */
+export function setBodySize(body: Body, axis: 'x' | 'y' | 'z', value: number): Body {
+  if (!Number.isFinite(value) || value <= 0) return body
+  if (axis === 'x') return { ...body, x1: body.x0 + value }
+  if (axis === 'y') return { ...body, y1: body.y0 + value }
+  return { ...body, z1: body.z0 + value }
+}
+
+export function setBodyRadius(body: Body, value: number): Body {
+  return { ...body, radius: clampRadius(body, value) }
 }
 
 export const LAYER_MM = 0.2
@@ -244,7 +360,7 @@ export function componentRecord(part: Placement, mesh: string): ComponentPart | 
 }
 
 export function compileSpec(design: Design): { ok: true; spec: Spec } | { ok: false; error: string } {
-  if (!design.housing) return { ok: false, error: 'Make a housing first.' }
+  if (design.bodies.length === 0) return { ok: false, error: 'Make a housing first.' }
   const contacts = designContacts(design)
   const parts: Spec['parts'] = []
   for (const trace of design.traces) {
@@ -320,13 +436,13 @@ export function gridDots(
   return dots
 }
 
-/** Bounds of the housing, the parts and the trace ends. Null when the design is empty. */
+/** Bounds of the bodies, the parts and the trace ends. Null when the design is empty. */
 export function designBounds(design: Design): { minX: number; minY: number; maxX: number; maxY: number } | null {
   const xs: number[] = []
   const ys: number[] = []
-  if (design.housing) {
-    xs.push(design.housing.x0, design.housing.x1)
-    ys.push(design.housing.y0, design.housing.y1)
+  for (const body of design.bodies) {
+    xs.push(body.x0, body.x1)
+    ys.push(body.y0, body.y1)
   }
   for (const part of design.parts) {
     const [x0, y0, , x1, y1] = partBox(part)
@@ -348,15 +464,21 @@ function round2(n: number): string {
 /** Lines for the side readout. Positions are millimetres, and each contact is also given from the housing corner. */
 export function describe(design: Design): string[] {
   const lines: string[] = []
-  if (!design.housing) {
+  const bounds = bodiesBounds(design.bodies)
+  if (!bounds) {
     lines.push('No housing yet.')
   } else {
-    const size = housingSize(design.housing)
-    const h = design.housing
-    lines.push(`Housing ${round2(size.x)} x ${round2(size.y)} x ${round2(size.z)} mm`)
-    lines.push(`  corner (${round2(h.x0)}, ${round2(h.y0)}, ${round2(h.z0)})`)
+    lines.push(
+      `${design.bodies.length} ${design.bodies.length === 1 ? 'body' : 'bodies'}, combined ${round2(bounds.maxX - bounds.minX)} x ${round2(bounds.maxY - bounds.minY)} x ${round2(bounds.maxZ - bounds.minZ)} mm`,
+    )
+    design.bodies.forEach((body, index) => {
+      const size = bodySize(body)
+      lines.push(
+        `  body ${index + 1} min (${round2(body.x0)}, ${round2(body.y0)}, ${round2(body.z0)}) size ${round2(size.x)} x ${round2(size.y)} x ${round2(size.z)}${body.radius > 0 ? `, radius ${round2(body.radius)}` : ''}`,
+      )
+    })
   }
-  const corner = design.housing ?? { x0: 0, y0: 0, z0: 0 }
+  const corner = bounds ? { x0: bounds.minX, y0: bounds.minY, z0: bounds.minZ } : { x0: 0, y0: 0, z0: 0 }
   design.parts.forEach((part, index) => {
     const box = partBox(part)
     const [x0, y0, z0, x1, y1, z1] = box

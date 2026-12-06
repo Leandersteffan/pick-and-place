@@ -1,28 +1,36 @@
-// The design being built. Undo keeps the housing, parts, traces and vias.
+// The design being built. Undo keeps the bodies, groups, parts, traces and vias.
 // The viewer is a different store and is only replaced when the user opens it.
-// There is one housing. Making or drawing another replaces it.
+// Make housing and Draw housing add another body. They never replace the ones
+// already there. Grouped bodies move together.
 import { createStore } from 'zustand/vanilla'
 import {
+  bodiesCenter,
+  bodyFromHousing,
   cornersError,
   designBounds,
   designContacts,
   gridDots,
-  housingCenter,
+  groupMates,
   housingFromCorners,
   LAYER_MM,
+  moveBodies,
   partBox,
+  setBodyCorner,
+  setBodyRadius,
+  setBodySize,
   STOCK_HOUSING,
   traceRecord,
+  type Body,
   type Design,
-  type Housing,
+  type Group,
   type Placement,
   type TraceEnds,
   type Via,
 } from './design'
-import { libraryPart, type LibraryId } from './library'
+import { libraryPart } from './library'
 
 export type Tool = 'select' | 'housing' | 'trace' | 'via'
-export type ItemKind = 'housing' | 'part' | 'trace' | 'via'
+export type ItemKind = 'body' | 'part' | 'trace' | 'via'
 export interface Picked {
   kind: ItemKind
   id: string
@@ -32,8 +40,6 @@ export type Draft =
   | { tool: 'trace'; x: number; y: number; z: number }
   | null
 
-export const HOUSING_ID = 'housing'
-
 /** The generated tray, already moved so it clears the housing. Not part of undo, like the Rhino preview. */
 export interface TrayPreview {
   positions: Float32Array
@@ -41,7 +47,8 @@ export interface TrayPreview {
 }
 
 interface Snapshot {
-  housing: Housing | null
+  bodies: Body[]
+  groups: Group[]
   parts: Placement[]
   traces: TraceEnds[]
   vias: Via[]
@@ -52,7 +59,8 @@ const EPS = 1e-9
 
 function shot(state: Design): Snapshot {
   return {
-    housing: state.housing ? { ...state.housing } : null,
+    bodies: state.bodies.map((body) => ({ ...body })),
+    groups: state.groups.map((group) => ({ ...group, members: [...group.members] })),
     parts: state.parts.map((part) => ({ ...part })),
     traces: state.traces.map((trace) => ({ ...trace })),
     vias: state.vias.map((via) => ({ ...via })),
@@ -79,8 +87,8 @@ function mm(n: number): string {
 
 const HINT: Record<Tool, string> = {
   select:
-    'Click to select, Shift-click adds. Drag on empty space for a window: left to right takes what is fully inside, right to left takes what it touches. Drag a selected item to move the selection. Page Up and Page Down move it one layer.',
-  housing: 'Click the first base corner.',
+    'Click to select, Shift-click adds. Drag on empty space for a window: left to right takes what is fully inside, right to left takes what it touches. Drag a selected item to move the selection. Group bound bodies move together. Page Up and Page Down move it one layer.',
+  housing: 'Click the first base corner. Each housing you draw is one more body.',
   trace: 'Click the first end. Red points, vias, and grid dots snap.',
   via: 'Click the via. Red points and grid dots snap. A via is a point, not a plug.',
 }
@@ -104,7 +112,7 @@ export interface BuilderState extends Design {
   makeHousing(): void
   clickHousing(x: number, y: number): void
   finishHousing(height: number): void
-  placePart(id: LibraryId): void
+  placePart(id: string): void
   dragPart(id: string, x: number, y: number): void
   dragSelection(dx: number, dy: number): void
   selectMany(picks: Picked[], additive: boolean): void
@@ -112,6 +120,11 @@ export interface BuilderState extends Design {
   clickTrace(x: number, y: number, z: number): void
   addVia(x: number, y: number, z: number): void
   moveSelection(dx: number, dy: number, dz: number): void
+  editBodyCorner(id: string, axis: 'x' | 'y' | 'z', value: number): void
+  editBodySize(id: string, axis: 'x' | 'y' | 'z', value: number): void
+  editBodyRadius(id: string, value: number): void
+  group(): void
+  ungroup(): void
   showGrid(): void
   hideGrid(): void
   select(pick: Picked | null, additive?: boolean): void
@@ -143,22 +156,35 @@ function record(get: () => BuilderState, set: Set, next: Snapshot, message: stri
 /** Keeps only picks that still exist, for after undo and redo. */
 function livePicks(state: Snapshot, picks: Picked[]): Picked[] {
   return picks.filter((pick) => {
-    if (pick.kind === 'housing') return state.housing !== null
+    if (pick.kind === 'body') return state.bodies.some((body) => body.id === pick.id)
     if (pick.kind === 'part') return state.parts.some((part) => part.id === pick.id)
     if (pick.kind === 'trace') return state.traces.some((trace) => trace.id === pick.id)
     return state.vias.some((via) => via.id === pick.id)
   })
 }
 
+function selectedBodyIds(picks: Picked[]): string[] {
+  return picks.filter((pick) => pick.kind === 'body').map((pick) => pick.id)
+}
+
+function addBody(get: () => BuilderState, set: Set, body: Body, message: string) {
+  record(get, set, { ...shot(get()), bodies: [...get().bodies, body] }, message, {
+    selection: [{ kind: 'body', id: body.id }],
+    draft: null,
+    tool: 'select',
+  })
+}
+
 export const builderStore = createStore<BuilderState>()((set, get) => ({
-  housing: null,
+  bodies: [],
+  groups: [],
   parts: [],
   traces: [],
   vias: [],
   tool: 'select',
   draft: null,
   selection: [],
-  message: 'Draw a housing, place a part, then draw a trace between the red points.',
+  message: 'Draw a housing, place a part, then draw a trace between the red points. Draw housing again for a second body.',
   gridOn: false,
   gridSpacing: 2,
   gridHeight: 0,
@@ -179,13 +205,12 @@ export const builderStore = createStore<BuilderState>()((set, get) => ({
   },
 
   makeHousing() {
-    const replaced = get().housing !== null
-    record(
+    const first = get().bodies.length === 0
+    addBody(
       get,
       set,
-      { ...shot(get()), housing: { ...STOCK_HOUSING } },
-      replaced ? 'The old housing is gone. A 20 by 12 by 3 mm housing is in its place.' : 'A 20 by 12 by 3 mm housing is on the bed.',
-      { selection: [{ kind: 'housing', id: HOUSING_ID }], draft: null, tool: 'select' },
+      bodyFromHousing(STOCK_HOUSING),
+      first ? 'A 20 by 12 by 3 mm housing is on the bed.' : 'Another 20 by 12 by 3 mm body is on the bed.',
     )
   },
 
@@ -215,23 +240,17 @@ export const builderStore = createStore<BuilderState>()((set, get) => ({
       set({ message: housing })
       return
     }
-    const replaced = get().housing !== null
     const size = `${mm(housing.x1 - housing.x0)} by ${mm(housing.y1 - housing.y0)} by ${mm(housing.z1 - housing.z0)} mm`
-    record(
-      get,
-      set,
-      { ...shot(get()), housing },
-      replaced ? `The old housing is gone. The new one is ${size}.` : `Housing ${size}.`,
-      { selection: [{ kind: 'housing', id: HOUSING_ID }], draft: null, tool: 'select' },
-    )
+    const first = get().bodies.length === 0
+    addBody(get, set, bodyFromHousing(housing), first ? `Housing ${size}.` : `Another body ${size}.`)
   },
 
   placePart(id) {
     const lib = libraryPart(id)
     if (!lib) return
-    const center = housingCenter(get().housing)
+    const center = bodiesCenter(get().bodies)
     const part: Placement = { id: nid(), libraryId: id, x: center.x, y: center.y, z: 0 }
-    const where = get().housing ? 'centered on the housing' : 'at the origin, because there is no housing yet'
+    const where = get().bodies.length > 0 ? 'centered on the housing' : 'at the origin, because there is no housing yet'
     record(
       get,
       set,
@@ -248,11 +267,11 @@ export const builderStore = createStore<BuilderState>()((set, get) => ({
   dragSelection(dx, dy) {
     const base = get().armed
     if (!base) return
-    const has = (kind: ItemKind, id: string) => get().selection.some((pick) => pick.kind === kind && pick.id === id)
+    const sel = get().selection
+    const chosen = groupMates(selectedBodyIds(sel), base.groups)
+    const has = (kind: ItemKind, id: string) => sel.some((pick) => pick.kind === kind && pick.id === id)
     set({
-      housing: base.housing && has('housing', HOUSING_ID)
-        ? { ...base.housing, x0: base.housing.x0 + dx, x1: base.housing.x1 + dx, y0: base.housing.y0 + dy, y1: base.housing.y1 + dy }
-        : base.housing,
+      bodies: moveBodies(base.bodies, chosen, dx, dy, 0),
       parts: base.parts.map((part) => (has('part', part.id) ? { ...part, x: part.x + dx, y: part.y + dy } : part)),
       traces: base.traces.map((trace) =>
         has('trace', trace.id) ? { ...trace, x0: trace.x0 + dx, y0: trace.y0 + dy, x1: trace.x1 + dx, y1: trace.y1 + dy } : trace,
@@ -313,7 +332,9 @@ export const builderStore = createStore<BuilderState>()((set, get) => ({
     }
     if (dx === 0 && dy === 0 && dz === 0) return
     const has = (kind: ItemKind, id: string) => picks.some((pick) => pick.kind === kind && pick.id === id)
+    const chosen = groupMates(selectedBodyIds(picks), get().groups)
     const next = shot(get())
+    next.bodies = moveBodies(next.bodies, chosen, dx, dy, dz)
     next.parts = next.parts.map((part) => (has('part', part.id) ? { ...part, x: part.x + dx, y: part.y + dy, z: part.z + dz } : part))
     next.traces = next.traces.map((trace) =>
       has('trace', trace.id)
@@ -321,10 +342,6 @@ export const builderStore = createStore<BuilderState>()((set, get) => ({
         : trace,
     )
     next.vias = next.vias.map((via) => (has('via', via.id) ? { ...via, x: via.x + dx, y: via.y + dy, z: via.z + dz } : via))
-    const housingPicked = next.housing !== null && has('housing', HOUSING_ID)
-    if (next.housing && housingPicked) {
-      next.housing = { ...next.housing, x0: next.housing.x0 + dx, x1: next.housing.x1 + dx, y0: next.housing.y0 + dy, y1: next.housing.y1 + dy }
-    }
     const below =
       dz < 0 &&
       (next.parts.some((part) => has('part', part.id) && partBox(part)[2] < -EPS) ||
@@ -334,11 +351,55 @@ export const builderStore = createStore<BuilderState>()((set, get) => ({
       set({ message: 'That would push something below the bed. A trace needs its top at least one layer up.' })
       return
     }
-    const parts: string[] = []
-    if (dx !== 0 || dy !== 0) parts.push(`${mm(dx)}, ${mm(dy)} mm in X and Y`)
-    if (dz !== 0) parts.push(`${dz > 0 ? 'up' : 'down'} ${mm(Math.abs(dz))} mm`)
-    const note = housingPicked && dz !== 0 ? ' The housing stays on the bed, so it only moved in X and Y.' : ''
-    record(get, set, next, `Moved ${picks.length} ${picks.length === 1 ? 'item' : 'items'} ${parts.join(' and ')}.${note}`)
+    const words: string[] = []
+    if (dx !== 0 || dy !== 0) words.push(`${mm(dx)}, ${mm(dy)} mm in X and Y`)
+    if (dz !== 0) words.push(`${dz > 0 ? 'up' : 'down'} ${mm(Math.abs(dz))} mm`)
+    record(get, set, next, `Moved ${picks.length} ${picks.length === 1 ? 'item' : 'items'} ${words.join(' and ')}.`)
+  },
+
+  editBodyCorner(id, axis, value) {
+    if (!Number.isFinite(value)) return
+    const bodies = get().bodies.map((body) => (body.id === id ? setBodyCorner(body, axis, value) : body))
+    record(get, set, { ...shot(get()), bodies }, `Body ${axis.toUpperCase()} corner set to ${mm(value)} mm.`)
+  },
+
+  editBodySize(id, axis, value) {
+    if (!Number.isFinite(value) || value <= 0) {
+      set({ message: 'A size has to be a positive number.' })
+      return
+    }
+    const bodies = get().bodies.map((body) => (body.id === id ? setBodySize(body, axis, value) : body))
+    record(get, set, { ...shot(get()), bodies }, `Body ${axis.toUpperCase()} size set to ${mm(value)} mm.`)
+  },
+
+  editBodyRadius(id, value) {
+    const bodies = get().bodies.map((body) => (body.id === id ? setBodyRadius(body, value) : body))
+    const body = bodies.find((item) => item.id === id)
+    record(get, set, { ...shot(get()), bodies }, body ? `Corner radius set to ${mm(body.radius)} mm.` : 'Radius set.')
+  },
+
+  group() {
+    const ids = selectedBodyIds(get().selection)
+    if (ids.length < 2) {
+      set({ message: 'Select two or more bodies to group.' })
+      return
+    }
+    const groups = get().groups.filter((group) => !group.members.some((member) => ids.includes(member)))
+    record(get, set, { ...shot(get()), groups: [...groups, { id: nid(), members: ids }] }, `Grouped ${ids.length} bodies. They move together now.`)
+  },
+
+  ungroup() {
+    const ids = new Set(selectedBodyIds(get().selection))
+    if (ids.size === 0) {
+      set({ message: 'Select a grouped body first.' })
+      return
+    }
+    const groups = get().groups.filter((group) => !group.members.some((member) => ids.has(member)))
+    if (groups.length === get().groups.length) {
+      set({ message: 'None of the selected bodies are grouped.' })
+      return
+    }
+    record(get, set, { ...shot(get()), groups }, 'Ungrouped the selection. Those bodies move on their own again.')
   },
 
   showGrid() {
@@ -375,7 +436,7 @@ export const builderStore = createStore<BuilderState>()((set, get) => ({
       ...state.traces.map((trace) => ({ kind: 'trace' as const, id: trace.id })),
       ...state.vias.map((via) => ({ kind: 'via' as const, id: via.id })),
     ]
-    set({ selection: all, message: `${all.length} parts, traces and vias selected. The housing is left out.` })
+    set({ selection: all, message: `${all.length} parts, traces and vias selected. The bodies are left out.` })
   },
 
   isSelected(pick) {
@@ -390,7 +451,11 @@ export const builderStore = createStore<BuilderState>()((set, get) => ({
     }
     const has = (kind: ItemKind, id: string) => picks.some((pick) => pick.kind === kind && pick.id === id)
     const next = shot(get())
-    if (has('housing', HOUSING_ID)) next.housing = null
+    next.bodies = next.bodies.filter((body) => !has('body', body.id))
+    const liveIds = new Set(next.bodies.map((body) => body.id))
+    next.groups = next.groups
+      .map((group) => ({ ...group, members: group.members.filter((member) => liveIds.has(member)) }))
+      .filter((group) => group.members.length >= 2)
     next.parts = next.parts.filter((part) => !has('part', part.id))
     next.traces = next.traces.filter((trace) => !has('trace', trace.id))
     next.vias = next.vias.filter((via) => !has('via', via.id))
@@ -448,7 +513,7 @@ export const builderStore = createStore<BuilderState>()((set, get) => ({
   },
 
   clear() {
-    record(get, set, { housing: null, parts: [], traces: [], vias: [] }, 'Cleared. Undo brings it back. The viewer is unchanged.', {
+    record(get, set, { bodies: [], groups: [], parts: [], traces: [], vias: [] }, 'Cleared. Undo brings it back. The viewer is unchanged.', {
       draft: null,
       selection: [],
       gridOn: false,

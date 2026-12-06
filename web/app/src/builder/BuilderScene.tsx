@@ -18,9 +18,9 @@ import type { Vec3 } from '../model/spec'
 import { readStl } from '../io/stl'
 import Bed from '../scene/Bed'
 import BuilderGrid from './BuilderGrid'
-import { builderStore, HOUSING_ID, type Picked } from './builderStore'
-import type { LibraryId } from './library'
+import { builderStore, type Picked } from './builderStore'
 import { loadLibraryMesh } from './libraryMeshes'
+import { bodyStl } from './slice'
 import {
   SNAP_MM,
   designBounds,
@@ -32,6 +32,7 @@ import {
   partContacts,
   snapHeight,
   traceRecord,
+  type Body,
   type Design,
   type Placement,
 } from './design'
@@ -73,12 +74,11 @@ function screenSnap(pointer: THREE.Vector2, camera: THREE.Camera, width: number,
 export function itemBoxes(design: Design): { pick: Picked; min: Vec3; max: Vec3 }[] {
   const out: { pick: Picked; min: Vec3; max: Vec3 }[] = []
   const contacts = designContacts(design)
-  const h = design.housing
-  if (h) {
+  for (const body of design.bodies) {
     out.push({
-      pick: { kind: 'housing', id: HOUSING_ID },
-      min: { x: Math.min(h.x0, h.x1), y: Math.min(h.y0, h.y1), z: Math.min(h.z0, h.z1) },
-      max: { x: Math.max(h.x0, h.x1), y: Math.max(h.y0, h.y1), z: Math.max(h.z0, h.z1) },
+      pick: { kind: 'body', id: body.id },
+      min: { x: Math.min(body.x0, body.x1), y: Math.min(body.y0, body.y1), z: Math.min(body.z0, body.z1) },
+      max: { x: Math.max(body.x0, body.x1), y: Math.max(body.y0, body.y1), z: Math.max(body.z0, body.z1) },
     })
   }
   for (const part of design.parts) {
@@ -144,8 +144,9 @@ interface Hit {
   snapped: boolean
 }
 
+/** Another selectable item on this click, not the body that received it. The body then lets that item take the click. */
 function hitsPickable(event: ThreeEvent<MouseEvent>): boolean {
-  return event.intersections.some((hit) => hit.object.userData.pickable === true)
+  return event.intersections.some((hit) => hit.object !== event.object && hit.object.userData.pickable === true)
 }
 
 function Box({ min, max, color, opacity = 1 }: { min: Vec3; max: Vec3; color: string; opacity?: number }) {
@@ -160,9 +161,9 @@ function Box({ min, max, color, opacity = 1 }: { min: Vec3; max: Vec3; color: st
   )
 }
 
-const geometryCache = new Map<LibraryId, THREE.BufferGeometry>()
+const geometryCache = new Map<string, THREE.BufferGeometry>()
 
-function useLibraryGeometry(id: LibraryId): THREE.BufferGeometry | null {
+function useLibraryGeometry(id: string): THREE.BufferGeometry | null {
   const [geometry, setGeometry] = useState<THREE.BufferGeometry | null>(() => geometryCache.get(id) ?? null)
   useEffect(() => {
     if (geometryCache.has(id)) {
@@ -223,8 +224,34 @@ function TrayMesh({ positions }: { positions: Float32Array }) {
   )
 }
 
+/** A housing body, rounded when it has a corner radius, a plain box otherwise. */
+function BodyMesh({ body, children, ...props }: { body: Body; children: ReactNode } & ThreeElements['mesh']) {
+  const geometry = useMemo(() => {
+    if (!(body.radius > 0)) return null
+    const made = new THREE.BufferGeometry()
+    made.setAttribute('position', new THREE.BufferAttribute(readStl(bodyStl(body)).positions, 3))
+    made.computeVertexNormals()
+    return made
+  }, [body.x0, body.y0, body.z0, body.x1, body.y1, body.z1, body.radius])
+  useEffect(() => () => geometry?.dispose(), [geometry])
+  if (geometry) {
+    return (
+      <mesh geometry={geometry} {...props}>
+        {children}
+      </mesh>
+    )
+  }
+  return (
+    <mesh position={[(body.x0 + body.x1) / 2, (body.y0 + body.y1) / 2, (body.z0 + body.z1) / 2]} {...props}>
+      <boxGeometry args={[Math.abs(body.x1 - body.x0), Math.abs(body.y1 - body.y0), Math.abs(body.z1 - body.z0)]} />
+      {children}
+    </mesh>
+  )
+}
+
 function BuilderWorld({ onMarquee }: { onMarquee: (rect: Marquee | null) => void }) {
-  const housing = useStore(builderStore, (s) => s.housing)
+  const bodies = useStore(builderStore, (s) => s.bodies)
+  const groups = useStore(builderStore, (s) => s.groups)
   const parts = useStore(builderStore, (s) => s.parts)
   const traces = useStore(builderStore, (s) => s.traces)
   const vias = useStore(builderStore, (s) => s.vias)
@@ -244,7 +271,7 @@ function BuilderWorld({ onMarquee }: { onMarquee: (rect: Marquee | null) => void
   const marqueeRef = useRef<Marquee | null>(null)
   const scratch = useMemo(() => ({ dir: new THREE.Vector3(), plane: new THREE.Plane(), hit: new THREE.Vector3(), at: new THREE.Vector3() }), [])
 
-  const design = useMemo(() => ({ housing, parts, traces, vias }), [housing, parts, traces, vias])
+  const design = useMemo(() => ({ bodies, groups, parts, traces, vias }), [bodies, groups, parts, traces, vias])
   const contacts = useMemo(() => designContacts(design), [design])
   const dots = useMemo(() => {
     if (!gridOn) return []
@@ -449,8 +476,6 @@ function BuilderWorld({ onMarquee }: { onMarquee: (rect: Marquee | null) => void
     return data
   }, [dots])
 
-  const housingPick: Picked = { kind: 'housing', id: HOUSING_ID }
-
   return (
     <>
       <BuilderGrid />
@@ -458,23 +483,27 @@ function BuilderWorld({ onMarquee }: { onMarquee: (rect: Marquee | null) => void
       <ambientLight intensity={0.7} />
       <directionalLight position={[80, -80, 160]} intensity={0.8} />
       {tray && <TrayMesh positions={tray.positions} />}
-      {housing && (
-        <mesh
-          position={[(housing.x0 + housing.x1) / 2, (housing.y0 + housing.y1) / 2, (housing.z0 + housing.z1) / 2]}
-          raycast={raycastWhenSelecting}
-          onPointerDown={(event) => {
-            if (hitsPickable(event)) return
-            grab(housingPick)(event)
-          }}
-          onClick={(event) => {
-            if (hitsPickable(event)) return
-            pickClick(housingPick)(event)
-          }}
-        >
-          <boxGeometry args={[Math.abs(housing.x1 - housing.x0), Math.abs(housing.y1 - housing.y0), Math.abs(housing.z1 - housing.z0)]} />
-          <meshStandardMaterial color={picked(housingPick) ? SELECTED : '#b4b4b4'} transparent opacity={picked(housingPick) ? 0.55 : 0.4} depthWrite={false} />
-        </mesh>
-      )}
+      {bodies.map((body) => {
+        const pick: Picked = { kind: 'body', id: body.id }
+        return (
+          <BodyMesh
+            key={body.id}
+            body={body}
+            userData={PICKABLE}
+            raycast={raycastWhenSelecting}
+            onPointerDown={(event) => {
+              if (hitsPickable(event)) return
+              grab(pick)(event)
+            }}
+            onClick={(event) => {
+              if (hitsPickable(event)) return
+              pickClick(pick)(event)
+            }}
+          >
+            <meshStandardMaterial color={picked(pick) ? SELECTED : '#b4b4b4'} transparent opacity={picked(pick) ? 0.55 : 0.4} depthWrite={false} />
+          </BodyMesh>
+        )
+      })}
       {housingPreview}
       {parts.map((part) => {
         const pick: Picked = { kind: 'part', id: part.id }

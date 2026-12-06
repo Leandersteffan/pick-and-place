@@ -10,5 +10,6 @@ web/**/dist/
 web/server/.tmp/
 .pytest_cache/
 .hypothesis/
+.venv/
 machine.json
 output/

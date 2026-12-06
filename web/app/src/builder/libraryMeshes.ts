@@ -22,22 +22,31 @@ const URLS: Record<MeshKind, Record<LibraryId, string>> = {
 const loaded = new Map<string, Uint8Array>()
 const pending = new Map<string, Promise<Uint8Array | null>>()
 
-export function cachedLibraryMesh(id: LibraryId, kind: MeshKind = 'body'): Uint8Array | null {
+export function cachedLibraryMesh(id: string, kind: MeshKind = 'body'): Uint8Array | null {
   return loaded.get(`${kind}:${id}`) ?? null
 }
 
-/** Puts bytes in the cache, for tests that read the meshes from disk. */
-export function preloadLibraryMesh(id: LibraryId, kind: MeshKind, bytes: Uint8Array): void {
+/** Puts bytes in the cache: for tests that read the meshes from disk, and for saved modules. */
+export function preloadLibraryMesh(id: string, kind: MeshKind, bytes: Uint8Array): void {
   loaded.set(`${kind}:${id}`, bytes)
 }
 
-export function loadLibraryMesh(id: LibraryId, kind: MeshKind = 'body'): Promise<Uint8Array | null> {
+/** Drops a module's cached meshes when it is deleted. */
+export function forgetLibraryMesh(id: string): void {
+  loaded.delete(`body:${id}`)
+  loaded.delete(`subtract:${id}`)
+}
+
+export function loadLibraryMesh(id: string, kind: MeshKind = 'body'): Promise<Uint8Array | null> {
   const key = `${kind}:${id}`
   const hit = loaded.get(key)
   if (hit) return Promise.resolve(hit)
   const running = pending.get(key)
   if (running) return running
-  const next = fetch(URLS[kind][id])
+  const url = URLS[kind][id as LibraryId]
+  // A saved module has no URL; its bytes are preloaded into the cache instead.
+  if (!url) return Promise.resolve(null)
+  const next = fetch(url)
     .then((response) => (response.ok ? response.arrayBuffer() : null))
     .then((buffer) => {
       if (!buffer) return null

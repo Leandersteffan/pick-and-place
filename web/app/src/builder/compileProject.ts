@@ -6,7 +6,7 @@ import { readStl, writeBinaryStl } from '../io/stl'
 import { deriveContactPoints } from '../model/contactPoints'
 import type { Project } from '../model/project'
 import type { Vec3 } from '../model/spec'
-import { compileSpec, type Design, type Housing } from './design'
+import { compileSpec, type Body, type Design } from './design'
 import { cachedLibraryMesh } from './libraryMeshes'
 
 function boxPositions(min: Vec3, max: Vec3): Float32Array {
@@ -35,21 +35,31 @@ function boxPositions(min: Vec3, max: Vec3): Float32Array {
   return Float32Array.from(out)
 }
 
-function housingBox(housing: Housing): { min: Vec3; max: Vec3 } {
-  return {
-    min: { x: Math.min(housing.x0, housing.x1), y: Math.min(housing.y0, housing.y1), z: Math.min(housing.z0, housing.z1) },
-    max: { x: Math.max(housing.x0, housing.x1), y: Math.max(housing.y0, housing.y1), z: Math.max(housing.z0, housing.z1) },
+/** The housing mesh for the viewer: every body as a box, concatenated. Slice unions them properly on the server. */
+function housingPositions(bodies: readonly Body[]): Float32Array {
+  const parts = bodies.map((body) =>
+    boxPositions(
+      { x: Math.min(body.x0, body.x1), y: Math.min(body.y0, body.y1), z: Math.min(body.z0, body.z1) },
+      { x: Math.max(body.x0, body.x1), y: Math.max(body.y0, body.y1), z: Math.max(body.z0, body.z1) },
+    ),
+  )
+  const total = parts.reduce((sum, p) => sum + p.length, 0)
+  const out = new Float32Array(total)
+  let at = 0
+  for (const p of parts) {
+    out.set(p, at)
+    at += p.length
   }
+  return out
 }
 
 export function compileProject(design: Design): { ok: true; project: Project } | { ok: false; error: string } {
   const compiled = compileSpec(design)
   if (!compiled.ok) return compiled
-  if (!design.housing) return { ok: false, error: 'Make a housing first.' }
+  if (design.bodies.length === 0) return { ok: false, error: 'Make a housing first.' }
   const spec = compiled.spec
-  const box = housingBox(design.housing)
   const files: Record<string, Uint8Array> = {
-    'housing.stl': writeBinaryStl(boxPositions(box.min, box.max)),
+    'housing.stl': writeBinaryStl(housingPositions(design.bodies)),
   }
   design.parts.forEach((placement, n) => {
     const part = spec.parts[design.traces.length + n]

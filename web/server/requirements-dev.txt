@@ -1,4 +1,4 @@
 -r requirements.txt
-pytest
-httpx
-hypothesis
+pytest==9.2.0
+httpx==0.29.0
+hypothesis==6.168.5

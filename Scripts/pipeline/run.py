@@ -5,7 +5,7 @@ import os
 import sys
 
 from pipeline.assemble import Part, assemble
-from pipeline.geometry import housing_clearance, mesh_bounds, rewrite_bed_mesh, shared_bed_shift, shift_layer_moves, slicer_shift
+from pipeline.geometry import housing_clearance, mesh_bounds, rewrite_bed_mesh, shared_bed_shift, shift_layer_moves, slicer_shift, straighten_sliced_mesh
 from pipeline.slicer import is_u1, printer_setup, slice_model
 from pipeline.traygen import ensure_pick_points, write_tray
 
@@ -61,6 +61,8 @@ def run(spec_dir, project_dir):
     tray_shift = (0.0, 0.0)
     model_shift = (0.0, 0.0)
     if use_orca:
+        straighten_sliced_mesh(tray_path, setup_gcode)
+        straighten_sliced_mesh(housing, part_gcode)
         tray_shift = slicer_shift(tray_path, setup_gcode)
         model_shift = slicer_shift(housing, part_gcode)
         if tray_shift is None or model_shift is None:

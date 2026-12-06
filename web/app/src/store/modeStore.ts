@@ -2,12 +2,13 @@
 // already was: load a project and play the path. Switching does not rebuild either.
 import { createStore } from 'zustand/vanilla'
 
-export type AppMode = 'builder' | 'viewer'
+export type AppMode = 'builder' | 'viewer' | 'module'
 
 export interface ModeState {
   mode: AppMode
   showBuilder(): void
   showViewer(): void
+  showModule(): void
 }
 
 export const modeStore = createStore<ModeState>()((set) => ({
@@ -17,5 +18,8 @@ export const modeStore = createStore<ModeState>()((set) => ({
   },
   showViewer() {
     set({ mode: 'viewer' })
+  },
+  showModule() {
+    set({ mode: 'module' })
   },
 }))

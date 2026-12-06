@@ -14,6 +14,24 @@ Install the tray library for that Python:
 python -m pip install manifold3d
 ```
 
+The web server and the tests run in a separate virtual environment. Create it once from the project root. On Windows:
+
+```text
+py -3 -m venv .venv
+.venv\Scripts\activate
+pip install -r web/server/requirements-dev.txt
+```
+
+On a Mac:
+
+```text
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r web/server/requirements-dev.txt
+```
+
+UV was considered as the package manager and set aside for a later look.
+
 Copy `machine.example.json` to `machine.json` in this folder, next to `Scripts`. Fill in the four lines:
 
 | Line | What to put |
@@ -47,16 +65,23 @@ npm run dev
 
 Open http://127.0.0.1:5173 and press **Load demo**.
 
-Slicing again from that page needs a second terminal:
+Slicing again from that page needs a second terminal. From `web/server`, on Windows:
 
 ```text
-cd web/server
-py -3 -m uvicorn pnp_server.app:app --host 127.0.0.1 --port 8765
+.venv\Scripts\python.exe -m uvicorn pnp_server.app:app --host 127.0.0.1 --port 8765
 ```
+
+On a Mac:
+
+```text
+.venv/bin/python -m uvicorn pnp_server.app:app --host 127.0.0.1 --port 8765
+```
+
+`machine.json` is unchanged. Its python line can later point at `.venv\Scripts\python.exe` on Windows or `.venv/bin/python` on a Mac, and until then Rhino keeps the Python it has.
 
 Without that server the page still shows the print.
 
-The builder inside that page produces the same output files as Rhino Slice. After a successful Slice from the builder, `output/combined_output.gcode`, `output/slice_log.txt`, `output/check.txt`, and the files under `output/spec/` are replaced. The Regenerate button in the viewer does not write to `output/`.
+The builder inside that page produces the same output files as Rhino Slice. Both the builder and Make module place many bodies, where a body is a box with a corner radius. They show each body's exact position and size as editable fields, move a body by typed millimetres including Z, group bodies so they move together, and round a body by its corner radius. The main builder unions its bodies into the one housing, and Make module settles its bodies together and unions two or more, or any rounded one, into the saved part. Make module draws a new part, saves it in the browser, and places it like the built-in parts. Export and Import part move that part as one JSON file. After a successful Slice from the builder, `output/combined_output.gcode`, `output/slice_log.txt`, `output/check.txt`, and the files under `output/spec/` are replaced. The Regenerate button in the viewer does not write to `output/`.
 
 ## The Rhino window
 

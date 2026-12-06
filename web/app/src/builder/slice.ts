@@ -6,7 +6,7 @@ import { applySliceResponse, regenerate } from '../backend/regenerate'
 import { readStl, writeBinaryStl } from '../io/stl'
 import type { Project } from '../model/project'
 import { compileProject } from './compileProject'
-import type { Design } from './design'
+import { bodiesBounds, type Body, type Design } from './design'
 import { loadLibraryMesh } from './libraryMeshes'
 
 export type SliceOutcome = { ok: true; project: Project; message: string } | { ok: false; message: string }
@@ -23,6 +23,86 @@ export function boxStl(x0: number, y0: number, z0: number, x1: number, y1: numbe
     for (const index of [a, b, c, a, c, d]) out.push(...p[index])
   }
   return writeBinaryStl(Float32Array.from(out))
+}
+
+const CORNER_SEGMENTS = 8
+
+/**
+ * A box with its four vertical edges rounded to `radius`. The bounding box is
+ * the same as the sharp box, so only the volume shrinks. A radius at or below
+ * zero falls back to the sharp box STL.
+ */
+export function roundedBoxStl(x0: number, y0: number, z0: number, x1: number, y1: number, z1: number, radius: number): Uint8Array {
+  const minX = Math.min(x0, x1)
+  const maxX = Math.max(x0, x1)
+  const minY = Math.min(y0, y1)
+  const maxY = Math.max(y0, y1)
+  const minZ = Math.min(z0, z1)
+  const maxZ = Math.max(z0, z1)
+  const r = Math.min(radius, (maxX - minX) / 2, (maxY - minY) / 2)
+  if (!(r > 1e-6)) return boxStl(minX, minY, minZ, maxX, maxY, maxZ)
+  const half = Math.PI / 2
+  const corners = [
+    { cx: maxX - r, cy: maxY - r, start: 0 },
+    { cx: minX + r, cy: maxY - r, start: half },
+    { cx: minX + r, cy: minY + r, start: Math.PI },
+    { cx: maxX - r, cy: minY + r, start: 3 * half },
+  ]
+  const outline: [number, number][] = []
+  for (const corner of corners) {
+    for (let i = 0; i <= CORNER_SEGMENTS; i++) {
+      const angle = corner.start + half * (i / CORNER_SEGMENTS)
+      outline.push([corner.cx + r * Math.cos(angle), corner.cy + r * Math.sin(angle)])
+    }
+  }
+  const cx = (minX + maxX) / 2
+  const cy = (minY + maxY) / 2
+  const out: number[] = []
+  const n = outline.length
+  for (let i = 0; i < n; i++) {
+    const a = outline[i]
+    const b = outline[(i + 1) % n]
+    // bottom cap, normal down
+    out.push(cx, cy, minZ, b[0], b[1], minZ, a[0], a[1], minZ)
+    // top cap, normal up
+    out.push(cx, cy, maxZ, a[0], a[1], maxZ, b[0], b[1], maxZ)
+    // side wall, normal out
+    out.push(a[0], a[1], minZ, b[0], b[1], minZ, b[0], b[1], maxZ)
+    out.push(a[0], a[1], minZ, b[0], b[1], maxZ, a[0], a[1], maxZ)
+  }
+  return writeBinaryStl(Float32Array.from(out))
+}
+
+/** The body as an STL: a plain box when sharp, a rounded box when it has a radius. */
+export function bodyStl(body: Body): Uint8Array {
+  return body.radius > 0
+    ? roundedBoxStl(body.x0, body.y0, body.z0, body.x1, body.y1, body.z1, body.radius)
+    : boxStl(Math.min(body.x0, body.x1), Math.min(body.y0, body.y1), Math.min(body.z0, body.z1), Math.max(body.x0, body.x1), Math.max(body.y0, body.y1), Math.max(body.z0, body.z1))
+}
+
+/** Signed volume of a triangle soup, for checks. */
+export function meshVolume(positions: Float32Array): number {
+  let v = 0
+  for (let i = 0; i + 8 < positions.length; i += 9) {
+    const ax = positions[i], ay = positions[i + 1], az = positions[i + 2]
+    const bx = positions[i + 3], by = positions[i + 4], bz = positions[i + 5]
+    const cx = positions[i + 6], cy = positions[i + 7], cz = positions[i + 8]
+    v += (ax * (by * cz - bz * cy) - ay * (bx * cz - bz * cx) + az * (bx * cy - by * cx)) / 6
+  }
+  return Math.abs(v)
+}
+
+/** Axis-aligned bounds of a triangle soup. */
+export function meshBounds(positions: Float32Array): { min: [number, number, number]; max: [number, number, number] } {
+  const min: [number, number, number] = [Infinity, Infinity, Infinity]
+  const max: [number, number, number] = [-Infinity, -Infinity, -Infinity]
+  for (let i = 0; i + 2 < positions.length; i += 3) {
+    for (let a = 0; a < 3; a++) {
+      min[a] = Math.min(min[a], positions[i + a])
+      max[a] = Math.max(max[a], positions[i + a])
+    }
+  }
+  return { min, max }
 }
 
 function moved(bytes: Uint8Array, dx: number, dy: number, dz: number): Uint8Array {
@@ -57,9 +137,9 @@ export async function pocketCutters(design: Design, project: Project): Promise<{
   return cutters
 }
 
-async function cutHousing(housing: Uint8Array, cutters: { name: string; bytes: Uint8Array }[], fetchImpl: FetchLike) {
+async function cutHousing(housings: { name: string; bytes: Uint8Array }[], cutters: { name: string; bytes: Uint8Array }[], fetchImpl: FetchLike) {
   const form = new FormData()
-  form.append('housing', new Blob([housing as BlobPart]), 'housing.stl')
+  for (const housing of housings) form.append('housing', new Blob([housing.bytes as BlobPart]), housing.name)
   for (const cutter of cutters) form.append('cutters', new Blob([cutter.bytes as BlobPart]), cutter.name)
   let res: Response
   try {
@@ -87,10 +167,10 @@ export async function generateTray(
   const compiled = compileProject(design)
   if (!compiled.ok) return { ok: false, message: compiled.error }
   const { spec, files } = compiled.project
-  const h = design.housing
+  const bounds = bodiesBounds(design.bodies)
   const form = new FormData()
   form.append('spec', JSON.stringify(spec))
-  if (h) form.append('housing_bounds', JSON.stringify([Math.min(h.x0, h.x1), Math.min(h.y0, h.y1), Math.max(h.x0, h.x1), Math.max(h.y0, h.y1)]))
+  if (bounds) form.append('housing_bounds', JSON.stringify([bounds.minX, bounds.minY, bounds.maxX, bounds.maxY]))
   for (const part of spec.parts) {
     if (part.type !== 'pcb' && part.type !== 'print') continue
     form.append('meshes', new Blob([files[part.mesh] as BlobPart]), part.mesh)
@@ -107,7 +187,7 @@ export async function generateTray(
   const clearance = body.clearance ?? 0
   const positions = Float32Array.from(readStl(base64ToBytes(body.tray_stl_b64)).positions)
   for (let i = 1; i < positions.length; i += 3) positions[i] -= clearance
-  const message = !h
+  const message = !bounds
     ? 'The tray is at the origin. Add a housing and press Generate tray again to leave the 10 mm gap.'
     : clearance > 0
       ? `The tray moved ${clearance.toFixed(1)} mm in -Y so it is 10 mm clear of the housing. The housing stayed where you built it. Press Generate tray again after you add traces or parts.`
@@ -123,7 +203,8 @@ export async function sliceDesign(design: Design, fetchImpl: FetchLike = default
   const project = compiled.project
   const cutters = await pocketCutters(design, project)
   if (typeof cutters === 'string') return { ok: false, message: cutters }
-  const cut = await cutHousing(project.files[project.spec.housing], cutters, fetchImpl)
+  const housings = design.bodies.map((body, index) => ({ name: `body-${index}.stl`, bytes: bodyStl(body) }))
+  const cut = await cutHousing(housings, cutters, fetchImpl)
   if (!cut.ok) return cut
   const ready: Project = {
     ...project,
@@ -150,4 +231,20 @@ export async function sliceDesign(design: Design, fetchImpl: FetchLike = default
     project: sliced,
     message: `Sliced ${traces} traces and ${sliced.spec.parts.length - traces} components in ${result.response.duration_s} s. ${cut.removed.toFixed(1)} mm³ of pockets were cut out of the housing. ${outputMsg} ${checkMsg}`,
   }
+}
+
+/** Unions several body meshes into one closed solid on the server. Used when a save holds more than one body or a rounded one. */
+export async function unionMeshes(meshes: { name: string; bytes: Uint8Array }[], fetchImpl: FetchLike = defaultFetch()): Promise<Uint8Array | string> {
+  const form = new FormData()
+  for (const mesh of meshes) form.append('meshes', new Blob([mesh.bytes as BlobPart]), mesh.name)
+  let res: Response
+  try {
+    res = await fetchImpl(apiUrl('/api/union'), { method: 'POST', body: form })
+  } catch (err) {
+    return `The slice server is not running. Start it from web/server. (${(err as Error).message})`
+  }
+  const body = (await readJson(res)) as { mesh_stl_b64?: string; detail?: string } | null
+  if (res.status === 404 || res.status >= 502) return 'The slice server is not running. Start it from web/server.'
+  if (!res.ok || !body?.mesh_stl_b64) return body?.detail ?? `The union failed (HTTP ${res.status}).`
+  return base64ToBytes(body.mesh_stl_b64)
 }

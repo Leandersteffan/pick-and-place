@@ -4,7 +4,7 @@ This is the handbook for the project. Read it before changing code. The short pa
 
 The printer builds an object that is already assembled. It prints a housing, pauses, picks traces and components off a tray, and places them into the housing. A trace and an LED are different moves. A successful print that lights was made when the tray, the slicing, and the printer file all still lived inside Grasshopper. That state is tag `v1`.
 
-Rhino still designs the part. The printed tray, the slicing, and the one printer file are built by `Scripts/pipeline`, a normal Python program. A page under `web/` loads a finished project, including `combined_output.gcode`, and shows the housing, the tray, and the toolpath. It does not replace Rhino, and it does not send a print. From `web/app`, run `npm install` and `npm run dev`, open http://127.0.0.1:5173, and press Load demo. Regenerating a slice from that page needs `py -3 -m uvicorn pnp_server.app:app --host 127.0.0.1 --port 8765` from `web/server`.
+Rhino still designs the part. The printed tray, the slicing, and the one printer file are built by `Scripts/pipeline`, a normal Python program. A page under `web/` loads a finished project, including `combined_output.gcode`, and shows the housing, the tray, and the toolpath. It does not replace Rhino, and it does not send a print. From `web/app`, run `npm install` and `npm run dev`, open http://127.0.0.1:5173, and press Load demo. Regenerating a slice from that page needs a second process from `web/server`, using the project virtual environment. On Windows: `.venv\Scripts\python.exe -m uvicorn pnp_server.app:app --host 127.0.0.1 --port 8765`. On a Mac: `.venv/bin/python -m uvicorn pnp_server.app:app --host 127.0.0.1 --port 8765`.
 
 ## Where the work is
 
@@ -66,7 +66,7 @@ The C# tray preview is not the tray that is printed. It still has to stay. Every
 6. The pipeline builds `output/spec/tray.stl`, slices the tray and the housing with Orca, shifts the toolpaths back onto the bed when the printer name is a Snapmaker U1, and writes `output/combined_output.gcode`.
 7. On success the button prints `Process Complete. Final G-Code saved in output folder.`
 
-The browser builder's Slice button follows the same pipeline path. It posts the housing and the cutters to `/api/pocket`, then sends the cut housing to `/api/slice` with `write_output=true`. On success the server clears `output/` and writes `combined_output.gcode`, `slice_log.txt`, `spec/spec.json`, `spec/tray.stl`, the housing STL, and every part STL, the same files Rhino Slice writes. It also writes `output/check.txt`: the word OK when the gcode checker finds nothing wrong, or one problem per line. The viewer Regenerate button does not set `write_output` and writes nothing to `output/`.
+The browser builder's Slice button follows the same pipeline path. Both the builder and Make module place many bodies, where a body is a box with a corner radius. They show each body's exact position and size as editable fields, move a body by typed millimetres including Z, group bodies so they move together, and round a body by its corner radius. The main Slice unions the housing bodies into the one `housing.stl` the spec names, where one sharp body stays a plain box and disjoint bodies are one housing. It posts those housing bodies and the cutters to `/api/pocket`, then sends the cut housing to `/api/slice` with `write_output=true`. On success the server clears `output/` and writes `combined_output.gcode`, `slice_log.txt`, `spec/spec.json`, `spec/tray.stl`, the housing STL, and every part STL, the same files Rhino Slice writes. It also writes `output/check.txt`: the word OK when the gcode checker finds nothing wrong, or one problem per line. The viewer Regenerate button does not set `write_output` and writes nothing to `output/`. Make module draws a new part in the browser from one or more bodies, saves it under a name, and places it like a built-in part. On save it settles every body together so the combined centre is over the origin and the combined bottom is on Z=0, refuses a contact that is off every top face, and unions two or more bodies or any rounded body into one closed mesh through a small function next to the pocket cut. Traces snap to its contacts, and Slice cuts that solid out of the housing. Export and Import part move it as one JSON file.
 
 Run the same job from a terminal, from the `Scripts` folder:
 
@@ -100,6 +100,26 @@ Dependencies to have on the machine:
 - Python 3 with `manifold3d`, the executable named by `python` in `machine.json`
 - OrcaSlicer, the executable named by `orca` in `machine.json`, and the machine profile named by `orca_machine`
 
+The web server and the tests run in a `.venv` at the project root, separate from the Python Rhino uses. Create it once and install the pinned requirements. On Windows:
+
+```text
+py -3 -m venv .venv
+.venv\Scripts\activate
+pip install -r web/server/requirements-dev.txt
+```
+
+On a Mac:
+
+```text
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r web/server/requirements-dev.txt
+```
+
+Start the server from `web/server` on Windows: `.venv\Scripts\python.exe -m uvicorn pnp_server.app:app --host 127.0.0.1 --port 8765`. On a Mac: `.venv/bin/python -m uvicorn pnp_server.app:app --host 127.0.0.1 --port 8765`.
+
+`machine.json` is unchanged. Its python line can later point at `.venv\Scripts\python.exe` on Windows or `.venv/bin/python` on a Mac, and until then Rhino keeps the Python it has. UV was considered as the package manager and set aside for a later look.
+
 ## The spec
 
 `output/spec/spec.json` is the contract between the Grasshopper exporter and `Scripts/pipeline`. Version 1. The schema that describes that file as Slice writes it today is `web/schema/spec.v1.schema.json`. Do not rename or remove spec fields.
@@ -128,7 +148,7 @@ The pipeline writes back `slot` on laid-out parts, `pocket` and `pocket_depth` o
 
 ## Where parts land on the bed
 
-Orca's `--slice 0` centers each mesh. After slicing, the shift is the extrusion center minus the mesh center. Only layer moves from the first `;LAYER_CHANGE` until the next `;TYPE:Custom` are shifted. The startup prime is not shifted. Arcs shift X and Y only, not I and J. A match for `G92` must not swallow a `G2`. One shared bed nudge is applied to both files, and the bed mesh line is rewritten from the housing bounds after that nudge.
+Orca's `--slice 0` centers each mesh. Orca may also set the tray down turned by a right angle. Before the shift, the pipeline turns that toolpath back so the plastic matches the mesh, and the 10 mm gap is measured on those meshes. That turn rotates arc offsets as well. After slicing, the shift is the extrusion center minus the mesh center. Only layer moves from the first `;LAYER_CHANGE` until the next `;TYPE:Custom` are shifted. The startup prime is not shifted. Arcs shift X and Y only, not I and J. A match for `G92` must not swallow a `G2`. One shared bed nudge is applied to both files, and the bed mesh line is rewritten from the housing bounds after that nudge.
 
 Picks use only that shared nudge. Places, tamps, and prinjection use the nudge plus the housing move.
 

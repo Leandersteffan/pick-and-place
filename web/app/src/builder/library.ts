@@ -15,7 +15,8 @@ export type LibraryId = 'Sequin' | 'Xiao' | 'WS2812b' | 'Flora' | 'CR2032'
 export type Box6 = [number, number, number, number, number, number]
 
 export interface LibraryPart {
-  id: LibraryId
+  /** A built-in LibraryId, or a saved module's name. */
+  id: string
   file: string
   kind: 'pcb' | 'print'
   /** Body box after settle. [x0, y0, z0, x1, y1, z1]. */
@@ -95,6 +96,23 @@ export const LIBRARY: readonly LibraryPart[] = [
   },
 ]
 
+// Saved modules register here at startup, so libraryPart resolves them by name
+// the same way it resolves a built-in. The body and subtract meshes are kept in
+// libraryMeshes' cache, not here.
+const registered = new Map<string, LibraryPart>()
+
+export function registerLibraryPart(part: LibraryPart): void {
+  registered.set(part.id, part)
+}
+
+export function unregisterLibraryPart(id: string): void {
+  registered.delete(id)
+}
+
+export function registeredParts(): LibraryPart[] {
+  return [...registered.values()]
+}
+
 export function libraryPart(id: string): LibraryPart | undefined {
-  return LIBRARY.find((part) => part.id === id)
+  return LIBRARY.find((part) => part.id === id) ?? registered.get(id)
 }
