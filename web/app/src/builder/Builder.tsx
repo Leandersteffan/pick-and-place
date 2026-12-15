@@ -1,5 +1,5 @@
 // The design surface. The viewer is the existing app, opened from here.
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState, type ChangeEvent } from 'react'
 import { useStore } from 'zustand'
 import { validateSpec } from '../schema/validate'
 import { modeStore } from '../store/modeStore'
@@ -8,7 +8,7 @@ import { uiStore } from '../store/uiStore'
 import BuilderScene from './BuilderScene'
 import { builderStore, type Picked, type Tool } from './builderStore'
 import { compileProject } from './compileProject'
-import { bodiesBounds, bodySize, describe, LAYER_MM, maxRadius, type Body } from './design'
+import { bodiesBounds, bodySize, describe, LAYER_MM, maxRadius, PRINTERS, type Body, type Placement } from './design'
 import { LIBRARY } from './library'
 import { loadLibraryMesh } from './libraryMeshes'
 import { moduleStore } from './moduleStore'
@@ -243,6 +243,118 @@ function HousingHeight() {
   )
 }
 
+function PartsMenu({ modules }: { modules: { id: string }[] }) {
+  const file = useRef<HTMLInputElement>(null)
+  const onImport = (event: ChangeEvent<HTMLInputElement>) => {
+    const picked = event.target.files?.[0]
+    event.target.value = ''
+    if (!picked) return
+    void picked.arrayBuffer().then((buffer) => {
+      const id = moduleStore.getState().importStl(picked.name, new Uint8Array(buffer))
+      if (id) builderStore.getState().placePart(id)
+    }).catch(() => moduleStore.setState({ message: 'That STL could not be read.' }))
+  }
+  return (
+    <>
+      <select
+        aria-label="Parts"
+        value=""
+        onChange={(event) => {
+          const id = event.target.value
+          if (id) builderStore.getState().placePart(id)
+        }}
+      >
+        <option value="">Parts</option>
+        <optgroup label="Built in">
+          {LIBRARY.map((part) => (
+            <option key={part.id} value={part.id}>
+              {part.id}
+            </option>
+          ))}
+        </optgroup>
+        {modules.length > 0 && (
+          <optgroup label="Saved">
+            {modules.map((module) => (
+              <option key={module.id} value={module.id}>
+                {module.id}
+              </option>
+            ))}
+          </optgroup>
+        )}
+      </select>
+      <button type="button" title="The file name is only the name. Click the part: the note on the right says Slice cuts it out of the housing." onClick={() => file.current?.click()}>Import</button>
+      <input ref={file} type="file" accept=".stl,model/stl" hidden onChange={onImport} />
+    </>
+  )
+}
+
+function FlipVia() {
+  const selection = useStore(builderStore, (s) => s.selection)
+  const vias = useStore(builderStore, (s) => s.vias)
+  if (selection.length !== 1 || selection[0].kind !== 'via') return null
+  const via = vias.find((item) => item.id === selection[0].id)
+  if (!via) return null
+  const hanging = via.up === false
+  return (
+    <button type="button" onClick={() => builderStore.getState().flipVia(via.id)}>
+      {hanging ? 'Stand on the point' : 'Hang below the point'}
+    </button>
+  )
+}
+
+function RoleNote() {
+  const selection = useStore(builderStore, (s) => s.selection)
+  const parts = useStore(builderStore, (s) => s.parts)
+  const picked = selection
+    .filter((pick) => pick.kind === 'part')
+    .map((pick) => parts.find((item) => item.id === pick.id))
+    .filter((part): part is Placement => part !== undefined)
+  const housing = picked.filter((part) => part.housing)
+  const placed = picked.filter((part) => !part.housing)
+  const bodies = selection.filter((pick) => pick.kind === 'body').length
+  const only = picked.length === 1 ? picked[0] : null
+  if (picked.length === 0 && bodies === 0) return null
+  return (
+    <>
+      {placed.length > 0 && (
+        <p className="builder-note">
+          {placed.map((part) => part.libraryId).join(', ')} {placed.length === 1 ? 'is a placed part. Slice cuts it out of the housing and picks it up.' : 'are placed parts. Slice cuts them out of the housing and picks them up.'} Press Make this the housing to print it as the housing and place other parts and traces in it.
+        </p>
+      )}
+      {housing.length > 0 && (
+        <p className="builder-note">
+          {housing.map((part) => part.libraryId).join(', ')} {housing.length === 1 ? 'is the housing.' : 'are the housing.'} Slice prints {housing.length === 1 ? 'this mesh' : 'these meshes'}. Place parts and draw traces on it, and Slice cuts those out.
+        </p>
+      )}
+      {only && (
+        <button type="button" onClick={() => builderStore.getState().setHousing(only.id, !only.housing)}>
+          {only.housing ? 'Make this a placed part' : 'Make this the housing'}
+        </button>
+      )}
+      {bodies > 0 && (
+        <p className="builder-note">
+          {bodies === 1 ? 'This box is part of the housing.' : 'These boxes are part of the housing.'} Slice prints that solid, with the parts and traces cut out of it.
+        </p>
+      )}
+    </>
+  )
+}
+
+function ContactButton() {
+  const selection = useStore(builderStore, (s) => s.selection)
+  const parts = useStore(builderStore, (s) => s.parts)
+  const contactFor = useStore(builderStore, (s) => s.contactFor)
+  if (selection.length !== 1 || selection[0].kind !== 'part') return null
+  const part = parts.find((item) => item.id === selection[0].id)
+  if (!part || LIBRARY.some((item) => item.id === part.libraryId)) return null
+  const on = contactFor === part.id
+  return (
+    <button type="button" onClick={() => builderStore.getState().setContactFor(on ? null : part.id)}>
+      {on ? 'Click the top of the part' : 'Add contact'}
+    </button>
+  )
+}
+
 export default function Builder() {
   const tool = useStore(builderStore, (s) => s.tool)
   const message = useStore(builderStore, (s) => s.message)
@@ -256,6 +368,7 @@ export default function Builder() {
   const past = useStore(builderStore, (s) => s.past.length)
   const future = useStore(builderStore, (s) => s.future.length)
   const modules = useStore(moduleStore, (s) => s.saved)
+  const printer = useStore(builderStore, (s) => s.printer)
   const [busy, setBusy] = useState<string | null>(null)
   const lines = describe({ bodies, groups, parts, traces, vias })
 
@@ -308,23 +421,23 @@ export default function Builder() {
         <strong>Builder</strong>
         <button type="button" title="Undo" aria-label="Undo" disabled={past === 0} onClick={() => builderStore.getState().undo()}>↩</button>
         <button type="button" title="Redo" aria-label="Redo" disabled={future === 0} onClick={() => builderStore.getState().redo()}>↪</button>
-        <button type="button" onClick={() => builderStore.getState().makeHousing()}>Make housing</button>
-        {toolButton('housing', 'Draw housing')}
+        {toolButton('housing', 'Draw box')}
         {toolButton('trace', 'Draw trace')}
         {toolButton('via', 'Add via')}
         {toolButton('select', 'Select')}
         <span className="toolbar-sep" />
-        {LIBRARY.map((part) => (
-          <button key={part.id} type="button" onClick={() => builderStore.getState().placePart(part.id)}>
-            {part.id}
-          </button>
-        ))}
-        {modules.map((module) => (
-          <button key={module.id} type="button" onClick={() => builderStore.getState().placePart(module.id)}>
-            {module.id}
-          </button>
-        ))}
+        <PartsMenu modules={modules} />
         <button type="button" onClick={() => modeStore.getState().showModule()}>Make module</button>
+        <label>
+          Printer{' '}
+          <select value={printer} onChange={(event) => builderStore.getState().setPrinter(event.target.value)}>
+            {PRINTERS.map((item) => (
+              <option key={item.id} value={item.id}>
+                {item.label}
+              </option>
+            ))}
+          </select>
+        </label>
         <span className="toolbar-sep" />
         <label>
           Grid mm{' '}
@@ -370,9 +483,16 @@ export default function Builder() {
         <p className="builder-message">{message}</p>
         <HousingHeight />
         <h2>Selection</h2>
+        <p className="builder-note">
+          Import an STL. It starts as a placed part. Click it and press Make this the housing to print that mesh as the housing, and to place other parts and traces in it.
+        </p>
+        <RoleNote />
+        <ContactButton />
+        <FlipVia />
         <MovePanel />
         <p className="builder-note">
-          Height mm is where free clicks for traces and vias land, and where the grid dots sit. Clicks on a red point take that point's height.
+          Draw box makes a box: two corners, then a height. That is the housing. Slice cuts the traces and the parts out of it, and that cut housing is what the printer prints. It pauses to pick and place them.
+          Height mm is where free clicks for traces and vias land, and where the grid dots sit. Clicks on a red point or a white trace end take that point's height.
           Page Up and Page Down move the selection by one 0.2 mm layer. Escape ends a drawing.
           Right drag orbits, Shift + right drag or middle drag pans, the wheel zooms.
           Slice needs the slice server: from web/server run py -3 -m uvicorn pnp_server.app:app --host 127.0.0.1 --port 8765.

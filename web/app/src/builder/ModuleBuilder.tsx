@@ -183,6 +183,7 @@ export default function ModuleBuilder() {
             type="text"
             value={name}
             placeholder="e.g. LED"
+            title="The name is only the label in Parts. Slice cuts the saved part out of the housing."
             onChange={(event) => moduleStore.getState().setName(event.target.value)}
             style={{ width: '8em' }}
           />
@@ -229,10 +230,12 @@ export default function ModuleBuilder() {
               contacts.map((c, i) => `\n  contact ${i + 1} (${round2(c.x)}, ${round2(c.y)}, ${round2(c.z)})`).join('')}
         </pre>
         <p className="builder-note">
-          Draw body is two base corners then a height, like the housing. Draw it again for another box, such as a small body with a larger body a millimetre
-          above it. Place contacts, then click the top of a body: the point sits on that face, and a trace is printed 0.2 mm above it. Select is for moving a body by typed
-          millimetres, grouping bodies so they move together, or rounding its corners. The arrows undo and redo. Save settles every body together, keeps it in this browser, and
-          adds it to the builder parts. It is a pcb with contacts, a print without. Two or more bodies, or a rounded one, union on the slice server.
+          1. Draw body: two corners, then a height. Draw it again for another box.
+          2. Click the top of a body to place a contact. A trace prints 0.2 mm above that face.
+          3. Save under a name. The name is only the label in Parts. Slice cuts that part out of the housing. It does not join the housing plastic.
+          4. Import on the builder reads an STL from your computer and does the same. Export here writes the JSON this page can import again.
+          A part with contacts is like the sequin. A part with none is placed and cut out, and traces snap to it after you add a contact.
+          Select moves a body, groups bodies, or rounds its corners. The arrows undo and redo.
         </p>
         <h2>Saved modules</h2>
         {saved.length === 0 ? (

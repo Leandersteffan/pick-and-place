@@ -26,6 +26,7 @@ import {
   deactivateModule,
   topContactAt,
   loadStoredModules,
+  moduleFromStl,
   moduleKind,
   parseModuleJson,
   persistModules,
@@ -74,6 +75,9 @@ export interface ModuleState {
   save(): Promise<void>
   /** Stores a module from an imported JSON file. A built-in name is refused. The same name replaces the saved one. */
   importText(text: string): void
+  /** The module id when the file was stored, or null when it was not an STL. */
+  importStl(filename: string, bytes: Uint8Array): string | null
+  addContact(id: string, x: number, y: number, z: number): string
   remove(id: string): void
 }
 
@@ -373,6 +377,45 @@ export const moduleStore = createStore<ModuleState>()((set, get) => ({
         settled.bodies.length === 1 ? 'body' : 'bodies'
       } with ${module.contacts.length} contact${module.contacts.length === 1 ? '' : 's'}. It is in the builder's parts now.`,
     })
+  },
+
+  importStl(filename, bytes): string | null {
+    try {
+      const base = filename.replace(/\.stl$/i, '').trim() || 'Import'
+      let name = base
+      let n = 2
+      while (LIBRARY.some((part) => part.id === name)) {
+        name = `${base} ${n}`
+        n += 1
+      }
+      const parsed = moduleFromStl(name, bytes)
+      if (typeof parsed === 'string') {
+        set({ message: parsed })
+        return null
+      }
+      const { saved } = get()
+      const existing = saved.some((module) => module.id === parsed.id)
+      if (existing) deactivateModule(parsed.id)
+      activateModule(parsed)
+      const next = existing ? saved.map((item) => (item.id === parsed.id ? parsed : item)) : [...saved, parsed]
+      persistModules(next)
+      set({ saved: next, message: `Imported ${parsed.id}.` })
+      return parsed.id
+    } catch {
+      set({ message: 'That STL could not be read.' })
+      return null
+    }
+  },
+
+  addContact(id, x, y, z) {
+    const current = get().saved.find((module) => module.id === id)
+    if (!current) return `${id} is a built-in part. Its contacts stay as they are.`
+    const module = { ...current, contacts: [...current.contacts, [x, y, z] as [number, number, number]] }
+    activateModule(module)
+    const next = get().saved.map((item) => (item.id === id ? module : item))
+    persistModules(next)
+    set({ saved: next })
+    return `Contact added on ${id}. A trace that ends there is printed 0.2 mm above it.`
   },
 
   importText(text) {

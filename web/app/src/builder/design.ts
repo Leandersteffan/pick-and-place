@@ -3,9 +3,15 @@
 // round(Z / 0.2) + 1, ends extended by width / 2 + 0.15, a contact within
 // 0.5 mm lifts the trace, and a contact under the trace becomes a type-3 tamp.
 import { roundHalfEven, TRACE_HEIGHT, TRACE_SIDE_OFFSET, TRACE_WIDTH } from '../editor/commands'
-import type { ComponentPart, Spec, TracePart, Vec3 } from '../model/spec'
+import type { ComponentPart, PlugPart, Spec, TracePart, Vec3 } from '../model/spec'
 import { libraryPart } from './library'
 
+/** Grasshopper plugRadius panel and plugHeight slider. The click is the top. */
+export const VIA_RADIUS = 0.95
+export const VIA_HEIGHT = 2.8
+/** The loft Grasshopper draws: a little wider than the placed plug, tighter at the top. */
+export const VIA_TOP_RADIUS = VIA_RADIUS + 0.35
+export const VIA_BOTTOM_RADIUS = VIA_RADIUS + 0.5
 export const SNAP_MM = 3
 export const ANGLE_LIMIT = 0.01
 export const STOCK_HOUSING = { x0: 0, y0: 0, z0: 0, x1: 20, y1: 12, z1: 3 }
@@ -40,6 +46,8 @@ export interface Placement {
   x: number
   y: number
   z: number
+  /** Printed as housing. Missing means a placed part, cut out and picked up. */
+  housing?: boolean
 }
 
 export interface TraceEnds {
@@ -56,7 +64,10 @@ export interface Via {
   id: string
   x: number
   y: number
+  /** The surface the plug is attached to. */
   z: number
+  /** False hangs the plug below that surface. Missing means it stands on it. */
+  up?: boolean
 }
 
 export interface Design {
@@ -65,7 +76,16 @@ export interface Design {
   parts: Placement[]
   traces: TraceEnds[]
   vias: Via[]
+  /** Written into spec.printer. Missing means the Snapmaker U1. */
+  printer?: string
 }
+
+/** The printers the pipeline already knows. The first one is the default. */
+export const PRINTERS: readonly { id: string; label: string }[] = [
+  { id: 'snapmaker u1', label: 'Snapmaker U1' },
+  { id: 'prusa xl', label: 'Prusa XL' },
+  { id: 'prusa mini', label: 'Prusa Mini' },
+]
 
 export interface Bounds {
   minX: number
@@ -119,6 +139,22 @@ export function bodiesCenter(bodies: readonly Housing[]): { x: number; y: number
   const b = bodiesBounds(bodies)
   if (!b) return { x: 0, y: 0 }
   return { x: (b.minX + b.maxX) / 2, y: (b.minY + b.maxY) / 2 }
+}
+
+/** True when this part is printed as housing instead of being picked up. */
+export function isHousing(part: Placement): boolean {
+  return part.housing === true
+}
+
+/** Where a new part lands: the middle of the boxes and of any part marked as housing. */
+export function placementCenter(design: { bodies: readonly Housing[]; parts: readonly Placement[] }): { x: number; y: number } {
+  const boxes: Housing[] = [...design.bodies]
+  for (const part of design.parts) {
+    if (!isHousing(part)) continue
+    const [x0, y0, z0, x1, y1, z1] = partBox(part)
+    boxes.push({ id: part.id, radius: 0, x0, y0, z0, x1, y1, z1 })
+  }
+  return bodiesCenter(boxes)
 }
 
 let bodySeq = 0
@@ -250,6 +286,67 @@ export function orthoPoint(start: { x: number; y: number }, pointer: { x: number
   return { x: start.x, y: pointer.y }
 }
 
+/** Top of the plug. Standing on the surface puts the top one height above it. */
+export function viaTop(via: Via): number {
+  return via.up === false ? via.z : via.z + VIA_HEIGHT
+}
+
+export function viaBottom(via: Via): number {
+  return viaTop(via) - VIA_HEIGHT
+}
+
+/** A via is a plug. place.z is the top, which is what the pipeline puts down. */
+export function viaRecord(via: Via): PlugPart {
+  const top = viaTop(via)
+  return {
+    type: 'plug',
+    radius: VIA_RADIUS,
+    height: VIA_HEIGHT,
+    place: { x: via.x, y: via.y, z: top },
+    pause_layer: pauseLayerOf(top),
+  }
+}
+
+/** Closest point on a trace centreline, or null when none is within maxDist. Z is the trace top. */
+export function nearestTracePoint(x: number, y: number, traces: readonly TraceEnds[], maxDist: number): { x: number; y: number; z: number } | null {
+  let best: { x: number; y: number; z: number } | null = null
+  let bestD = maxDist
+  for (const trace of traces) {
+    const dx = trace.x1 - trace.x0
+    const dy = trace.y1 - trace.y0
+    const span = dx * dx + dy * dy
+    if (span < 1e-12) continue
+    const t = Math.min(1, Math.max(0, ((x - trace.x0) * dx + (y - trace.y0) * dy) / span))
+    const px = trace.x0 + t * dx
+    const py = trace.y0 + t * dy
+    const distance = Math.hypot(x - px, y - py)
+    if (distance > bestD) continue
+    bestD = distance
+    best = { x: px, y: py, z: Math.max(trace.z0, trace.z1) }
+  }
+  return best
+}
+
+/**
+ * Where a new via attaches. A click near a trace sits on that trace, anywhere
+ * along it. A click on a housing sits on the housing top. Otherwise it sits
+ * at the click height. The plug then stands on that surface.
+ */
+export function seatVia(x: number, y: number, z: number, design: { traces: readonly TraceEnds[]; bodies: readonly Body[]; parts?: readonly Placement[] }): { x: number; y: number; z: number } {
+  const onTrace = nearestTracePoint(x, y, design.traces, Math.max(SNAP_MM, TRACE_WIDTH / 2))
+  if (onTrace) return onTrace
+  let surface = z
+  for (const body of design.bodies) {
+    const x0 = Math.min(body.x0, body.x1)
+    const x1 = Math.max(body.x0, body.x1)
+    const y0 = Math.min(body.y0, body.y1)
+    const y1 = Math.max(body.y0, body.y1)
+    if (x < x0 || x > x1 || y < y0 || y > y1) continue
+    surface = Math.max(surface, Math.max(body.z0, body.z1))
+  }
+  return { x, y, z: surface }
+}
+
 export function pauseLayerOf(height: number): number {
   const layer = Math.trunc(roundHalfEven(height / 0.2)) + 1
   return layer < 1 ? 1 : layer
@@ -273,8 +370,22 @@ function segmentGap(px: number, py: number, ax: number, ay: number, bx: number, 
   return Math.hypot(px - (ax + t * abx), py - (ay + t * aby))
 }
 
-/** One trace record, or an error. `ends` is the clicked line, before the extension. */
-export function traceRecord(ends: TraceEnds, contacts: readonly Vec3[]): { ok: true; part: TracePart } | { ok: false; error: string } {
+const JOIN_MM = 0.5
+
+function endMeetsTrace(x: number, y: number, ends: TraceEnds, siblings: readonly TraceEnds[]): boolean {
+  return siblings.some(
+    (other) =>
+      other.id !== ends.id &&
+      (Math.hypot(other.x0 - x, other.y0 - y) <= JOIN_MM || Math.hypot(other.x1 - x, other.y1 - y) <= JOIN_MM),
+  )
+}
+
+/** One trace record, or an error. `ends` is the clicked line, before the extension. An end that meets another trace extends by half the width, to the outer edge of that trace, and not past it. */
+export function traceRecord(
+  ends: TraceEnds,
+  contacts: readonly Vec3[],
+  siblings: readonly TraceEnds[] = [],
+): { ok: true; part: TracePart } | { ok: false; error: string } {
   const direction = unit(ends.x0, ends.y0, ends.x1, ends.y1)
   if (!direction) return { ok: false, error: 'A trace is too short.' }
   const { ux, uy, length } = direction
@@ -290,14 +401,20 @@ export function traceRecord(ends: TraceEnds, contacts: readonly Vec3[]): { ok: t
     }
   }
   const extension = TRACE_WIDTH / 2 + TRACE_SIDE_OFFSET
-  const fromX = ends.x0 - ux * extension
-  const fromY = ends.y0 - uy * extension
-  const toX = ends.x1 + ux * extension
-  const toY = ends.y1 + uy * extension
+  const meet0 = endMeetsTrace(ends.x0, ends.y0, ends, siblings)
+  const meet1 = endMeetsTrace(ends.x1, ends.y1, ends, siblings)
+  // Half the width lands on the other trace's outer edge. The extra 0.15 is only for a free end.
+  const joined = TRACE_WIDTH / 2
+  const ext0 = meet0 ? joined : extension
+  const ext1 = meet1 ? joined : extension
+  const fromX = ends.x0 - ux * ext0
+  const fromY = ends.y0 - uy * ext0
+  const toX = ends.x1 + ux * ext1
+  const toY = ends.y1 + uy * ext1
   const tamps: TracePart['tamps'] = []
   if (length >= TRACE_WIDTH) {
-    tamps.push({ x: ends.x0, y: ends.y0, z, type: 0 })
-    tamps.push({ x: ends.x1, y: ends.y1, z, type: 0 })
+    if (!meet0) tamps.push({ x: ends.x0, y: ends.y0, z, type: 0 })
+    if (!meet1) tamps.push({ x: ends.x1, y: ends.y1, z, type: 0 })
   }
   const top = z
   const bottom = z - TRACE_HEIGHT - 0.01
@@ -360,15 +477,17 @@ export function componentRecord(part: Placement, mesh: string): ComponentPart | 
 }
 
 export function compileSpec(design: Design): { ok: true; spec: Spec } | { ok: false; error: string } {
-  if (design.bodies.length === 0) return { ok: false, error: 'Make a housing first.' }
+  if (design.bodies.length === 0 && !design.parts.some(isHousing)) return { ok: false, error: 'Make a housing first.' }
   const contacts = designContacts(design)
   const parts: Spec['parts'] = []
   for (const trace of design.traces) {
-    const built = traceRecord(trace, contacts)
+    const built = traceRecord(trace, contacts, design.traces)
     if (!built.ok) return built
     parts.push(built.part)
   }
+  for (const via of design.vias) parts.push(viaRecord(via))
   for (const placement of design.parts) {
+    if (isHousing(placement)) continue
     const record = componentRecord(placement, 'part-0.stl')
     if (!record) return { ok: false, error: `${placement.libraryId} has no area.` }
     parts.push(record)
@@ -380,7 +499,7 @@ export function compileSpec(design: Design): { ok: true; spec: Spec } | { ok: fa
     ok: true,
     spec: {
       version: 1,
-      printer: 'snapmaker u1',
+      printer: design.printer && design.printer.trim() ? design.printer.trim() : 'snapmaker u1',
       use_trace_braid: false,
       housing: 'housing.stl',
       tray: 'generated',
@@ -436,6 +555,48 @@ export function gridDots(
   return dots
 }
 
+/**
+ * The box the 10 mm gap is measured on: the bodies, the parts, and each trace
+ * including its width and the extension past the clicked ends. A trace drawn
+ * toward the tray makes this box stick out of the housing, and that edge is
+ * the nearest point of the build.
+ */
+export function clearanceBounds(design: Design): { minX: number; minY: number; maxX: number; maxY: number } | null {
+  const xs: number[] = []
+  const ys: number[] = []
+  const contacts = designContacts(design)
+  for (const body of design.bodies) {
+    xs.push(body.x0, body.x1)
+    ys.push(body.y0, body.y1)
+  }
+  for (const part of design.parts) {
+    const [x0, y0, , x1, y1] = partBox(part)
+    xs.push(x0, x1)
+    ys.push(y0, y1)
+  }
+  for (const trace of design.traces) {
+    const built = traceRecord(trace, contacts, design.traces)
+    if (!built.ok) {
+      xs.push(trace.x0, trace.x1)
+      ys.push(trace.y0, trace.y1)
+      continue
+    }
+    const half = built.part.width / 2
+    const x0 = Math.min(built.part.line_from.x, built.part.line_to.x)
+    const x1 = Math.max(built.part.line_from.x, built.part.line_to.x)
+    const y0 = Math.min(built.part.line_from.y, built.part.line_to.y)
+    const y1 = Math.max(built.part.line_from.y, built.part.line_to.y)
+    xs.push(built.part.horizontal ? x0 : x0 - half, built.part.horizontal ? x1 : x1 + half)
+    ys.push(built.part.horizontal ? y0 - half : y0, built.part.horizontal ? y1 + half : y1)
+  }
+  for (const via of design.vias) {
+    xs.push(via.x - VIA_BOTTOM_RADIUS, via.x + VIA_BOTTOM_RADIUS)
+    ys.push(via.y - VIA_BOTTOM_RADIUS, via.y + VIA_BOTTOM_RADIUS)
+  }
+  if (xs.length === 0) return null
+  return { minX: Math.min(...xs), minY: Math.min(...ys), maxX: Math.max(...xs), maxY: Math.max(...ys) }
+}
+
 /** Bounds of the bodies, the parts and the trace ends. Null when the design is empty. */
 export function designBounds(design: Design): { minX: number; minY: number; maxX: number; maxY: number } | null {
   const xs: number[] = []
@@ -453,6 +614,10 @@ export function designBounds(design: Design): { minX: number; minY: number; maxX
     xs.push(trace.x0, trace.x1)
     ys.push(trace.y0, trace.y1)
   }
+  for (const via of design.vias) {
+    xs.push(via.x - VIA_BOTTOM_RADIUS, via.x + VIA_BOTTOM_RADIUS)
+    ys.push(via.y - VIA_BOTTOM_RADIUS, via.y + VIA_BOTTOM_RADIUS)
+  }
   if (xs.length === 0) return null
   return { minX: Math.min(...xs), minY: Math.min(...ys), maxX: Math.max(...xs), maxY: Math.max(...ys) }
 }
@@ -465,8 +630,11 @@ function round2(n: number): string {
 export function describe(design: Design): string[] {
   const lines: string[] = []
   const bounds = bodiesBounds(design.bodies)
-  if (!bounds) {
+  const housingParts = design.parts.filter(isHousing)
+  if (!bounds && housingParts.length === 0) {
     lines.push('No housing yet.')
+  } else if (!bounds) {
+    lines.push(`${housingParts.map((part) => part.libraryId).join(', ')} ${housingParts.length === 1 ? 'is' : 'are'} the housing.`)
   } else {
     lines.push(
       `${design.bodies.length} ${design.bodies.length === 1 ? 'body' : 'bodies'}, combined ${round2(bounds.maxX - bounds.minX)} x ${round2(bounds.maxY - bounds.minY)} x ${round2(bounds.maxZ - bounds.minZ)} mm`,
@@ -485,7 +653,11 @@ export function describe(design: Design): string[] {
     lines.push('')
     lines.push(`${part.libraryId} ${index + 1}`)
     lines.push(`  size ${round2(x1 - x0)} x ${round2(y1 - y0)} x ${round2(z1 - z0)} mm`)
-    lines.push(`  bottom Z ${round2(z0)}, top Z ${round2(z1)}, pause layer ${pauseLayerOf(z1)}`)
+    lines.push(
+      part.housing
+        ? `  housing. Slice prints this mesh. Top Z ${round2(z1)}.`
+        : `  bottom Z ${round2(z0)}, top Z ${round2(z1)}, pause layer ${pauseLayerOf(z1)}`,
+    )
     lines.push(`  centre (${round2((x0 + x1) / 2)}, ${round2((y0 + y1) / 2)}, ${round2((z0 + z1) / 2)})`)
     partContacts(part).forEach((contact, n) => {
       lines.push(
@@ -498,7 +670,7 @@ export function describe(design: Design): string[] {
     lines.push('')
     lines.push(`Trace ${index + 1} (${round2(trace.x0)}, ${round2(trace.y0)}) to (${round2(trace.x1)}, ${round2(trace.y1)})`)
     lines.push(`  drawn at Z ${round2(Math.max(trace.z0, trace.z1))}`)
-    const built = traceRecord(trace, contacts)
+    const built = traceRecord(trace, contacts, design.traces)
     if (built.ok) {
       const lifted = built.part.place.z > Math.max(trace.z0, trace.z1) + 1e-6
       lines.push(
@@ -509,7 +681,12 @@ export function describe(design: Design): string[] {
     }
   })
   design.vias.forEach((via, index) => {
+    const plug = viaRecord(via)
     lines.push(`Via ${index + 1} (${round2(via.x)}, ${round2(via.y)}, ${round2(via.z)})`)
+    lines.push(
+      `  plug radius ${VIA_RADIUS} mm, height ${VIA_HEIGHT} mm, ${via.up === false ? 'hanging below' : 'standing on'} the point, pause layer ${plug.pause_layer}`,
+    )
+    if (viaBottom(via) < -1e-6) lines.push('  its bottom is below the bed. Move it up, or flip it so it stands on the point.')
   })
   return lines
 }

@@ -10,6 +10,8 @@ import math
 LAYER_HEIGHT = 0.2
 TRACE_HEIGHT = 0.2
 TRACE_WIDTH = 2.8
+PLUG_RADIUS = 0.95
+PLUG_HEIGHT = 2.8
 END_OFFSET = 0.15
 ANGLE_LIMIT = 0.01
 
@@ -141,8 +143,20 @@ def component_record(kind, box, contacts):
     return record
 
 
-def build_parts(traces, contacts, components):
-    """traces are end tuples, components are (kind, box). Returns (parts, errors)."""
+def plug_record(point):
+    """A via point. The Grasshopper plug: radius 0.95, height 2.8, top at the point."""
+    x, y, z = point
+    return {
+        "type": "plug",
+        "radius": PLUG_RADIUS,
+        "height": PLUG_HEIGHT,
+        "place": xyz(x, y, z),
+        "pause_layer": pause_layer(z),
+    }
+
+
+def build_parts(traces, contacts, components, vias=None):
+    """traces are end tuples, components are (kind, box), vias are points. Returns (parts, errors)."""
     parts = []
     errors = []
     for ends in traces:
@@ -151,6 +165,8 @@ def build_parts(traces, contacts, components):
             errors.append(error)
             continue
         parts.append(record)
+    for point in vias or []:
+        parts.append(plug_record(point))
     for kind, box in components:
         record = component_record(kind, box, contacts)
         if record is None:

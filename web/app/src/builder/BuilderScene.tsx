@@ -23,6 +23,9 @@ import { loadLibraryMesh } from './libraryMeshes'
 import { bodyStl } from './slice'
 import {
   SNAP_MM,
+  VIA_BOTTOM_RADIUS,
+  VIA_HEIGHT,
+  VIA_TOP_RADIUS,
   designBounds,
   designContacts,
   gridDots,
@@ -30,8 +33,11 @@ import {
   orthoPoint,
   partBox,
   partContacts,
+  seatVia,
   snapHeight,
   traceRecord,
+  viaBottom,
+  viaTop,
   type Body,
   type Design,
   type Placement,
@@ -86,7 +92,7 @@ export function itemBoxes(design: Design): { pick: Picked; min: Vec3; max: Vec3 
     out.push({ pick: { kind: 'part', id: part.id }, min: { x: x0, y: y0, z: z0 }, max: { x: x1, y: y1, z: z1 } })
   }
   for (const trace of design.traces) {
-    const built = traceRecord(trace, contacts)
+    const built = traceRecord(trace, contacts, design.traces)
     if (!built.ok) continue
     const { line_from: a, line_to: b, width, height } = built.part
     const half = width / 2
@@ -98,7 +104,11 @@ export function itemBoxes(design: Design): { pick: Picked; min: Vec3; max: Vec3 
     })
   }
   for (const via of design.vias) {
-    out.push({ pick: { kind: 'via', id: via.id }, min: { x: via.x, y: via.y, z: via.z }, max: { x: via.x, y: via.y, z: via.z } })
+    out.push({
+      pick: { kind: 'via', id: via.id },
+      min: { x: via.x - VIA_BOTTOM_RADIUS, y: via.y - VIA_BOTTOM_RADIUS, z: viaBottom(via) },
+      max: { x: via.x + VIA_BOTTOM_RADIUS, y: via.y + VIA_BOTTOM_RADIUS, z: viaTop(via) },
+    })
   }
   return out
 }
@@ -278,11 +288,24 @@ function BuilderWorld({ onMarquee }: { onMarquee: (rect: Marquee | null) => void
     const made = gridDots(designBounds(design), gridSpacing, gridHeight)
     return Array.isArray(made) ? made : []
   }, [gridOn, gridSpacing, gridHeight, design])
-  const snapPoints = useMemo<Vec3[]>(() => [...contacts, ...vias.map((via) => ({ x: via.x, y: via.y, z: via.z })), ...dots], [contacts, vias, dots])
+  const snapPoints = useMemo<Vec3[]>(
+    () => [
+      ...contacts,
+      ...traces.flatMap((trace) => [
+        { x: trace.x0, y: trace.y0, z: trace.z0 },
+        { x: trace.x1, y: trace.y1, z: trace.z1 },
+      ]),
+      ...vias.map((via) => ({ x: via.x, y: via.y, z: via.z })),
+      ...dots,
+    ],
+    [contacts, traces, vias, dots],
+  )
 
   const picked = (pick: Picked) => selection.some((item) => item.kind === pick.kind && item.id === pick.id)
   const planeZ = tool === 'trace' || tool === 'via' ? gridHeight : 0
-  const raycastWhenSelecting = tool === 'select' ? undefined : () => undefined
+  // A drawing tool ignores item hits so the click lands on the bed. Select has to put the real
+  // raycast back: passing undefined leaves the previous no-op in place, and then nothing can be dragged.
+  const raycastForTool = tool === 'select' ? THREE.Mesh.prototype.raycast : () => undefined
 
   const wasDrag = (event: MouseEvent) => {
     const start = downAt.current
@@ -338,6 +361,7 @@ function BuilderWorld({ onMarquee }: { onMarquee: (rect: Marquee | null) => void
       if (dragRef.current) {
         dragRef.current = null
         builderStore.getState().commitArmed()
+        builderStore.getState().setSnapGrab(null)
         return
       }
       const box = marqueeRef.current
@@ -392,6 +416,8 @@ function BuilderWorld({ onMarquee }: { onMarquee: (rect: Marquee | null) => void
 
   const onPlaneDown = (event: ThreeEvent<PointerEvent>) => {
     if (tool !== 'select' || event.button !== 0) return
+    const closer = event.intersections.some((hit) => hit.object !== event.object && hit.object.userData.pickable === true && hit.distance <= event.distance)
+    if (closer) return
     const rect = gl.domElement.getBoundingClientRect()
     const x = event.nativeEvent.clientX - rect.left
     const y = event.nativeEvent.clientY - rect.top
@@ -408,7 +434,8 @@ function BuilderWorld({ onMarquee }: { onMarquee: (rect: Marquee | null) => void
       return
     }
     if (state.tool === 'via') {
-      state.addVia(hit.x, hit.y, hit.z)
+      const seat = seatVia(hit.x, hit.y, hit.z, state)
+      state.addVia(seat.x, seat.y, seat.z)
       return
     }
     if (state.tool === 'trace') {
@@ -432,6 +459,22 @@ function BuilderWorld({ onMarquee }: { onMarquee: (rect: Marquee | null) => void
     if (event.shiftKey) return
     const state = builderStore.getState()
     if (!state.isSelected(pick)) state.select(pick)
+    if (pick.kind === 'part') {
+      const part = state.parts.find((item) => item.id === pick.id)
+      const pins = part ? partContacts(part) : []
+      let best = pins[0]
+      let bestD = Infinity
+      for (const pin of pins) {
+        const distance = Math.hypot(pin.x - event.point.x, pin.y - event.point.y)
+        if (distance < bestD) {
+          best = pin
+          bestD = distance
+        }
+      }
+      state.setSnapGrab(part && best ? { partId: part.id, lx: best.x - part.x, ly: best.y - part.y } : null)
+    } else {
+      state.setSnapGrab(null)
+    }
     state.armHistory()
     const plane = new THREE.Plane(new THREE.Vector3(0, 0, 1), -event.point.z)
     dragRef.current = { plane, x: event.point.x, y: event.point.y, moved: false }
@@ -447,7 +490,7 @@ function BuilderWorld({ onMarquee }: { onMarquee: (rect: Marquee | null) => void
     if (tool !== 'trace' || draft?.tool !== 'trace' || !hover) return null
     const end = orthoPoint(draft, hover)
     const near = nearestContact(end.x, end.y, snapPoints, 0.5)
-    const built = traceRecord({ id: 'preview', x0: draft.x, y0: draft.y, z0: draft.z, x1: end.x, y1: end.y, z1: near ? near.z : draft.z }, contacts)
+    const built = traceRecord({ id: 'preview', x0: draft.x, y0: draft.y, z0: draft.z, x1: end.x, y1: end.y, z1: near ? near.z : draft.z }, contacts, traces)
     return built.ok ? traceBox(built.part) : null
   }, [tool, draft, hover, contacts, snapPoints])
 
@@ -490,7 +533,7 @@ function BuilderWorld({ onMarquee }: { onMarquee: (rect: Marquee | null) => void
             key={body.id}
             body={body}
             userData={PICKABLE}
-            raycast={raycastWhenSelecting}
+            raycast={raycastForTool}
             onPointerDown={(event) => {
               if (hitsPickable(event)) return
               grab(pick)(event)
@@ -509,8 +552,22 @@ function BuilderWorld({ onMarquee }: { onMarquee: (rect: Marquee | null) => void
         const pick: Picked = { kind: 'part', id: part.id }
         return (
           <group key={part.id}>
-            <PartBody part={part} userData={PICKABLE} raycast={raycastWhenSelecting} onPointerDown={grab(pick)} onClick={pickClick(pick)}>
-              <meshStandardMaterial color={picked(pick) ? SELECTED : '#285ac8'} side={THREE.DoubleSide} />
+            <PartBody
+              part={part}
+              userData={PICKABLE}
+              raycast={raycastForTool}
+              onPointerDown={grab(pick)}
+              onClick={(event) => {
+                const state = builderStore.getState()
+                if (state.contactFor === part.id && !wasDrag(event.nativeEvent)) {
+                  event.stopPropagation()
+                  state.addContactAt(part.id, event.point.x, event.point.y)
+                  return
+                }
+                pickClick(pick)(event)
+              }}
+            >
+              <meshStandardMaterial color={picked(pick) ? SELECTED : part.housing ? '#b4b4b4' : '#285ac8'} side={THREE.DoubleSide} />
             </PartBody>
             {partContacts(part).map((contact, index) => (
               <mesh key={index} position={[contact.x, contact.y, contact.z]} raycast={() => undefined}>
@@ -522,25 +579,43 @@ function BuilderWorld({ onMarquee }: { onMarquee: (rect: Marquee | null) => void
         )
       })}
       {traces.map((trace) => {
-        const built = traceRecord(trace, contacts)
+        const built = traceRecord(trace, contacts, traces)
         if (!built.ok) return null
         const box = traceBox(built.part)
         const pick: Picked = { kind: 'trace', id: trace.id }
+        const hitHeight = Math.max(box.height, 1.6)
         return (
-          <mesh
-            key={trace.id}
-            position={[box.center.x, box.center.y, box.center.z]}
-            rotation={[0, 0, box.rotZ]}
-            userData={PICKABLE}
-            raycast={raycastWhenSelecting}
-            onPointerDown={grab(pick)}
-            onClick={pickClick(pick)}
-          >
-            <boxGeometry args={[box.length, box.width, box.height]} />
-            <meshStandardMaterial color={picked(pick) ? SELECTED : '#dc5a28'} />
-          </mesh>
+          <group key={trace.id} position={[box.center.x, box.center.y, box.center.z + (hitHeight - box.height) / 2]} rotation={[0, 0, box.rotZ]}>
+            <mesh userData={PICKABLE} raycast={raycastForTool} onPointerDown={grab(pick)} onClick={pickClick(pick)}>
+              <boxGeometry args={[box.length, box.width, hitHeight]} />
+              <meshBasicMaterial transparent opacity={0} depthWrite={false} />
+            </mesh>
+            <mesh position={[0, 0, -(hitHeight - box.height) / 2]} raycast={() => undefined}>
+              <boxGeometry args={[box.length, box.width, box.height]} />
+              <meshStandardMaterial color={picked(pick) ? SELECTED : '#dc5a28'} />
+            </mesh>
+          </group>
         )
       })}
+      {traces.flatMap((trace) =>
+        ([0, 1] as const).map((end) => {
+          const pick: Picked = { kind: 'trace-end', id: trace.id, end }
+          const at = end === 0 ? [trace.x0, trace.y0, trace.z0] : [trace.x1, trace.y1, trace.z1]
+          return (
+            <mesh
+              key={`${trace.id}-end-${end}`}
+              position={at as [number, number, number]}
+              userData={PICKABLE}
+              raycast={raycastForTool}
+              onPointerDown={grab(pick)}
+              onClick={pickClick(pick)}
+            >
+              <sphereGeometry args={[0.7, 16, 12]} />
+              <meshStandardMaterial color={picked(pick) ? SELECTED : '#ffffff'} />
+            </mesh>
+          )
+        }),
+      )}
       {tracePreview && (
         <mesh position={[tracePreview.center.x, tracePreview.center.y, tracePreview.center.z]} rotation={[0, 0, tracePreview.rotZ]} raycast={() => undefined}>
           <boxGeometry args={[tracePreview.length, tracePreview.width, tracePreview.height]} />
@@ -558,14 +633,15 @@ function BuilderWorld({ onMarquee }: { onMarquee: (rect: Marquee | null) => void
         return (
           <mesh
             key={via.id}
-            position={[via.x, via.y, via.z]}
+            position={[via.x, via.y, viaTop(via) - VIA_HEIGHT / 2]}
+            rotation={[Math.PI / 2, 0, 0]}
             userData={PICKABLE}
-            raycast={raycastWhenSelecting}
+            raycast={raycastForTool}
             onPointerDown={grab(pick)}
             onClick={pickClick(pick)}
           >
-            <sphereGeometry args={[0.4, 12, 10]} />
-            <meshStandardMaterial color={picked(pick) ? SELECTED : '#dc5a28'} />
+            <cylinderGeometry args={[VIA_TOP_RADIUS, VIA_BOTTOM_RADIUS, VIA_HEIGHT, 24]} />
+            <meshStandardMaterial color={picked(pick) ? SELECTED : '#c47a2c'} />
           </mesh>
         )
       })}

@@ -2,7 +2,7 @@
 
 import os
 
-from pipeline.geometry import housing_clearance, mesh_bounds, shared_bed_shift
+from pipeline.geometry import assembly_bounds, housing_clearance, mesh_bounds, shared_bed_shift
 from pipeline.slicer import printer_setup
 
 
@@ -23,7 +23,7 @@ def bed_offsets(spec_dir, spec):
         }
     housing = os.path.join(spec_dir, spec.get("housing") or "housing.3mf")
     tray_bounds = mesh_bounds(os.path.join(spec_dir, "tray.stl"))
-    model_bounds = mesh_bounds(housing)
+    model_bounds = assembly_bounds(mesh_bounds(housing), spec.get("parts"))
     extra_y = housing_clearance(tray_bounds, model_bounds, 10.0)
     if extra_y:
         model_bounds = (model_bounds[0], model_bounds[1] + extra_y, model_bounds[2], model_bounds[3] + extra_y)

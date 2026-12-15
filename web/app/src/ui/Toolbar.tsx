@@ -25,6 +25,7 @@ export function SpecStatusChip() {
 export default function Toolbar() {
   const loading = useStore(projectStore, (s) => s.loading)
   const name = useStore(projectStore, (s) => s.project?.name)
+  const printer = useStore(projectStore, (s) => s.project?.spec.printer)
   const hasProject = useStore(projectStore, (s) => s.project !== null)
   const bundleInput = useRef<HTMLInputElement>(null)
   const gcodeInput = useRef<HTMLInputElement>(null)
@@ -89,6 +90,7 @@ export default function Toolbar() {
       <input ref={folderInput} type="file" multiple hidden onChange={onFolder} />
       <span className="toolbar-fill" />
       {busy ? <span className="toolbar-muted">{loading}…</span> : name ? <span className="toolbar-muted">{name}</span> : null}
+      {printer ? <span className="toolbar-muted">Printer: {printer}</span> : null}
       <SpecStatusChip />
     </header>
   )

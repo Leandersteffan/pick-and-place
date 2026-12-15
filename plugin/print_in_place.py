@@ -216,6 +216,7 @@ def report(doc):
         lines.append(layer_line(doc, name, kinds))
     lines.append("")
     lines.append(housing_line(doc))
+    lines.append("A mesh is the housing only on Default, as the one closed solid. A component is included only on Part, Parts, or PLA. The pocket cut out of the housing has to be a closed solid on Subtract. Any other layer name is left out. The file name does not decide this.")
     return "\n".join(lines)
 
 
@@ -878,6 +879,7 @@ def housing_brep(doc):
 def collect_model(doc):
     contacts = []
     traces = []
+    vias = []
     bad_traces = 0
     components = []
     for obj in iter_objects(doc):
@@ -892,6 +894,9 @@ def collect_model(doc):
             if tagged or name in ("Part", "Parts"):
                 point = shape.Location
                 contacts.append((point.X, point.Y, point.Z))
+            elif name == "Traces":
+                point = shape.Location
+                vias.append((point.X, point.Y, point.Z))
             continue
         if name == "Traces" and int(obj.ObjectType) & CURVE:
             ends = curve_ends(shape)
@@ -915,7 +920,7 @@ def collect_model(doc):
             )))
     if bad_traces:
         raise RuntimeError("{0} trace(s) are not straight. Draw them with Draw trace.".format(bad_traces))
-    return contacts, traces, components
+    return contacts, traces, components, vias
 
 
 def meshes_from_brep(brep):
@@ -1003,17 +1008,18 @@ def gather_job(doc, cut=True):
     python_path = machine_config.tool_path(machine, "python")
     if cut:
         machine_config.tool_path(machine, "orca")
-    contacts, traces, components = collect_model(doc)
+    contacts, traces, components, vias = collect_model(doc)
     builder = load_spec_build()
     boxes = [(kind, box) for kind, _brep, box in components]
-    parts, errors = builder.build_parts(traces, contacts, boxes)
+    parts, errors = builder.build_parts(traces, contacts, boxes, vias)
     if errors:
         raise RuntimeError(errors[0])
     if not parts:
         raise RuntimeError("Draw a trace or place a part before slicing.")
     housing = cut_pockets(housing_brep(doc), pocket_cutters(doc, parts)) if cut else None
     trace_count = sum(1 for item in parts if item["type"] == "trace_cloth")
-    component_count = len(parts) - trace_count
+    via_count = sum(1 for item in parts if item["type"] == "plug")
+    component_count = len(parts) - trace_count - via_count
     return {
         "root": root,
         "python": python_path,
@@ -1021,6 +1027,7 @@ def gather_job(doc, cut=True):
         "parts": parts,
         "components": components,
         "trace_count": trace_count,
+        "via_count": via_count,
         "component_count": component_count,
         "spec": builder.spec_document(parts),
     }
@@ -1204,12 +1211,13 @@ def generate_tray(doc):
     spec_path = write_preview_spec(job)
     stl_path = os.path.join(os.path.dirname(spec_path), "tray.stl")
     run_traygen(job, spec_path, stl_path)
-    from pipeline.geometry import housing_clearance, mesh_bounds
+    from pipeline.geometry import assembly_bounds, housing_clearance, mesh_bounds
     tray_bounds = mesh_bounds(stl_path)
     housing = housing_bounds(doc)
+    built = assembly_bounds(housing, job["spec"].get("parts"))
     shift = 0.0
-    if tray_bounds is not None and housing is not None:
-        shift = housing_clearance(tray_bounds, housing, 10.0)
+    if tray_bounds is not None and built is not None:
+        shift = housing_clearance(tray_bounds, built, 10.0)
     mesh = ascii_stl_mesh(stl_path)
     if mesh is None:
         raise RuntimeError("The tray file was empty.")
@@ -1226,8 +1234,8 @@ def generate_tray(doc):
     if housing is None:
         return "Tray is on the Tray layer, at the origin. Add one housing on Default and press Generate tray again to leave the 10 mm gap."
     if shift:
-        return "Tray is on the Tray layer, {0:.1f} mm clear of the housing. The housing stayed where you built it. Press Generate tray again after you add traces or parts.".format(shift)
-    return "Tray is on the Tray layer. It already clears the housing by 10 mm. Press Generate tray again after you add traces or parts."
+        return "Tray is on the Tray layer, {0:.1f} mm clear of the nearest point of the build. The housing stayed where you built it. Press Generate tray again after you add traces or parts.".format(shift)
+    return "Tray is on the Tray layer. It already clears the build by 10 mm. Press Generate tray again after you add traces or parts."
 
 
 def show_window():
@@ -1338,8 +1346,8 @@ def show_window():
             status.Text = report(doc)
 
         schedule(work)
-        return "Slicing {0} traces and {1} components. The pockets are cut out of the housing first. Rhino waits until Orca finishes.".format(
-            job["trace_count"], job["component_count"]
+        return "Slicing {0} traces, {1} vias, and {2} components. The pockets are cut out of the housing first. Rhino waits until Orca finishes.".format(
+            job["trace_count"], job["via_count"], job["component_count"]
         )
 
     def on_part(filename):

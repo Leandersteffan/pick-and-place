@@ -8,6 +8,7 @@
 // the library and its body and subtract meshes are put in the mesh cache, so
 // libraryPart, compileProject, and Slice resolve it exactly like a built-in.
 import { base64ToBytes } from '../backend/client'
+import { readStl, writeBinaryStl } from '../io/stl'
 import type { Vec3 } from '../model/spec'
 import { bodiesBounds, type Body, type Housing } from './design'
 import { registerLibraryPart, unregisterLibraryPart, type Box6, type LibraryPart } from './library'
@@ -164,6 +165,49 @@ export function persistModules(modules: readonly Module[]): void {
   } catch {
     // A full or unavailable localStorage leaves the in-memory list working.
   }
+}
+
+/**
+ * An STL becomes a module: its centre over the origin, its bottom on Z=0,
+ * no contacts. Slice cuts that mesh out of the housing. Contacts are added later.
+ */
+export function moduleFromStl(name: string, bytes: Uint8Array): Module | string {
+  const trimmed = name.trim()
+  if (!trimmed) return 'The STL needs a name.'
+  let mesh
+  try {
+    mesh = readStl(bytes)
+  } catch {
+    return 'That file is not an STL mesh.'
+  }
+  if (mesh.positions.length < 9) return 'That STL has no triangles.'
+  let minX = Infinity
+  let minY = Infinity
+  let minZ = Infinity
+  let maxX = -Infinity
+  let maxY = -Infinity
+  let maxZ = -Infinity
+  const positions = mesh.positions
+  for (let i = 0; i < positions.length; i += 3) {
+    minX = Math.min(minX, positions[i])
+    maxX = Math.max(maxX, positions[i])
+    minY = Math.min(minY, positions[i + 1])
+    maxY = Math.max(maxY, positions[i + 1])
+    minZ = Math.min(minZ, positions[i + 2])
+    maxZ = Math.max(maxZ, positions[i + 2])
+  }
+  if (!(maxX > minX) || !(maxY > minY) || !(maxZ > minZ)) return 'That STL is flat, so it has no volume to place.'
+  const cx = (minX + maxX) / 2
+  const cy = (minY + maxY) / 2
+  const settled = new Float32Array(positions.length)
+  for (let i = 0; i < positions.length; i += 3) {
+    settled[i] = positions[i] - cx
+    settled[i + 1] = positions[i + 1] - cy
+    settled[i + 2] = positions[i + 2] - minZ
+  }
+  const stl = bytesToBase64(writeBinaryStl(settled))
+  const box: Box6 = [minX - cx, minY - cy, 0, maxX - cx, maxY - cy, maxZ - minZ]
+  return { id: trimmed, box, contacts: [], bodyStlB64: stl, subtractStlB64: stl }
 }
 
 /** Puts a module in the library and its meshes in the cache. */

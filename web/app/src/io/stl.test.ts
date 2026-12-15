@@ -50,6 +50,14 @@ describe('STL detection', () => {
     expect(Array.from(readStl(bytes).positions)).toEqual(Array.from(tri))
   })
 
+  it('reads a binary file whose header says solid and contains facet', () => {
+    const tri = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 1])
+    const bytes = writeBinaryStl(tri)
+    bytes.set(new TextEncoder().encode('solid name facet normal'), 0)
+    expect(isAsciiStl(bytes)).toBe(true)
+    expect(Array.from(readStl(bytes).positions)).toEqual(Array.from(tri))
+  })
+
   it('reads ASCII case-insensitively for the solid/facet probe', () => {
     const text = 'SOLID x\n FACET normal 0 0 1\n outer loop\n vertex 1 2 3\n vertex 4 5 6\n vertex -1 -2.5e0 7\n endloop\n endfacet\nendsolid x\n'
     const bytes = new TextEncoder().encode(text)

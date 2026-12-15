@@ -6,7 +6,7 @@ import { applySliceResponse, regenerate } from '../backend/regenerate'
 import { readStl, writeBinaryStl } from '../io/stl'
 import type { Project } from '../model/project'
 import { compileProject } from './compileProject'
-import { bodiesBounds, type Body, type Design } from './design'
+import { clearanceBounds, isHousing, type Body, type Design } from './design'
 import { loadLibraryMesh } from './libraryMeshes'
 
 export type SliceOutcome = { ok: true; project: Project; message: string } | { ok: false; message: string }
@@ -130,6 +130,7 @@ export async function pocketCutters(design: Design, project: Project): Promise<{
     cutters.push({ name: `groove-${index}.stl`, bytes: boxStl(box[0], box[1], top - part.height, box[2], box[3], top) })
   })
   for (const placement of design.parts) {
+    if (isHousing(placement)) continue
     const bytes = await loadLibraryMesh(placement.libraryId, 'subtract')
     if (!bytes) return `The pocket of ${placement.libraryId} did not load.`
     cutters.push({ name: `${placement.libraryId}-${placement.id}.stl`, bytes: moved(bytes, placement.x, placement.y, placement.z) })
@@ -162,12 +163,12 @@ export async function generateTray(
   design: Design,
   fetchImpl: FetchLike = defaultFetch(),
 ): Promise<{ ok: true; positions: Float32Array; clearance: number; message: string } | { ok: false; message: string }> {
-  if (design.parts.length === 0 && design.traces.length === 0) return { ok: false, message: 'Draw a trace or place a part first. The tray holds them.' }
+  if (!design.parts.some((part) => !isHousing(part)) && design.traces.length === 0 && design.vias.length === 0) return { ok: false, message: 'Draw a trace, add a via, or place a part first. The tray holds them.' }
   await Promise.all(design.parts.map((part) => loadLibraryMesh(part.libraryId)))
   const compiled = compileProject(design)
   if (!compiled.ok) return { ok: false, message: compiled.error }
   const { spec, files } = compiled.project
-  const bounds = bodiesBounds(design.bodies)
+  const bounds = clearanceBounds(design)
   const form = new FormData()
   form.append('spec', JSON.stringify(spec))
   if (bounds) form.append('housing_bounds', JSON.stringify([bounds.minX, bounds.minY, bounds.maxX, bounds.maxY]))
@@ -190,13 +191,13 @@ export async function generateTray(
   const message = !bounds
     ? 'The tray is at the origin. Add a housing and press Generate tray again to leave the 10 mm gap.'
     : clearance > 0
-      ? `The tray moved ${clearance.toFixed(1)} mm in -Y so it is 10 mm clear of the housing. The housing stayed where you built it. Press Generate tray again after you add traces or parts.`
-      : 'The tray already clears the housing by 10 mm. Press Generate tray again after you add traces or parts.'
+      ? `The tray moved ${clearance.toFixed(1)} mm in -Y so it is 10 mm clear of the nearest point of the build. The housing stayed where you built it. Press Generate tray again after you add traces or parts.`
+      : 'The tray already clears the build by 10 mm. Press Generate tray again after you add traces or parts.'
   return { ok: true, positions, clearance, message }
 }
 
 export async function sliceDesign(design: Design, fetchImpl: FetchLike = defaultFetch()): Promise<SliceOutcome> {
-  if (design.parts.length === 0 && design.traces.length === 0) return { ok: false, message: 'Draw a trace or place a part before slicing.' }
+  if (!design.parts.some((part) => !isHousing(part)) && design.traces.length === 0 && design.vias.length === 0) return { ok: false, message: 'Draw a trace, add a via, or place a part before slicing.' }
   await Promise.all(design.parts.map((part) => loadLibraryMesh(part.libraryId)))
   const compiled = compileProject(design)
   if (!compiled.ok) return { ok: false, message: compiled.error }
@@ -204,6 +205,13 @@ export async function sliceDesign(design: Design, fetchImpl: FetchLike = default
   const cutters = await pocketCutters(design, project)
   if (typeof cutters === 'string') return { ok: false, message: cutters }
   const housings = design.bodies.map((body, index) => ({ name: `body-${index}.stl`, bytes: bodyStl(body) }))
+  for (const part of design.parts) {
+    if (!isHousing(part)) continue
+    const bytes = await loadLibraryMesh(part.libraryId, 'body')
+    if (!bytes) return { ok: false, message: `The mesh of ${part.libraryId} did not load, so it cannot be the housing.` }
+    housings.push({ name: `housing-${part.id}.stl`, bytes: moved(bytes, part.x, part.y, part.z) })
+  }
+  if (housings.length === 0) return { ok: false, message: 'Make a housing first. Draw a box, or select a part and press Make this the housing.' }
   const cut = await cutHousing(housings, cutters, fetchImpl)
   if (!cut.ok) return cut
   const ready: Project = {
@@ -220,6 +228,7 @@ export async function sliceDesign(design: Design, fetchImpl: FetchLike = default
   }
   const sliced = applySliceResponse(ready, result.response)
   const traces = sliced.spec.parts.filter((p) => p.type === 'trace_cloth' || p.type === 'trace_braid').length
+  const vias = sliced.spec.parts.filter((p) => p.type === 'plug').length
   const checks = result.response.checks ?? []
   const checkMsg = checks.length === 0 ? 'The gcode check passed.' : checks.join(' ')
   const writeError = result.response.write_error
@@ -229,7 +238,7 @@ export async function sliceDesign(design: Design, fetchImpl: FetchLike = default
   return {
     ok: true,
     project: sliced,
-    message: `Sliced ${traces} traces and ${sliced.spec.parts.length - traces} components in ${result.response.duration_s} s. ${cut.removed.toFixed(1)} mm³ of pockets were cut out of the housing. ${outputMsg} ${checkMsg}`,
+    message: `Sliced ${traces} traces, ${vias} vias, and ${sliced.spec.parts.length - traces - vias} components in ${result.response.duration_s} s. The traces and the parts were cut out of the housing, and that cut housing is what the printer prints. It pauses to pick and place them, including each via. ${outputMsg} ${checkMsg}`,
   }
 }
 

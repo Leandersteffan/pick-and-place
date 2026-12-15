@@ -5,7 +5,7 @@ import os
 import sys
 
 from pipeline.assemble import Part, assemble
-from pipeline.geometry import housing_clearance, mesh_bounds, rewrite_bed_mesh, shared_bed_shift, shift_layer_moves, slicer_shift, straighten_sliced_mesh
+from pipeline.geometry import assembly_bounds, housing_clearance, mesh_bounds, rewrite_bed_mesh, shared_bed_shift, shift_layer_moves, slicer_shift, straighten_sliced_mesh
 from pipeline.slicer import is_u1, printer_setup, slice_model
 from pipeline.traygen import ensure_pick_points, write_tray
 
@@ -68,7 +68,7 @@ def run(spec_dir, project_dir):
         if tray_shift is None or model_shift is None:
             raise RuntimeError("Could not match the sliced position to the mesh.")
         tray_bounds = mesh_bounds(tray_path)
-        model_bounds = mesh_bounds(housing)
+        model_bounds = assembly_bounds(mesh_bounds(housing), spec.get("parts"))
         extra_y = housing_clearance(tray_bounds, model_bounds, 10.0)
         if extra_y:
             model_bounds = (
@@ -77,7 +77,7 @@ def run(spec_dir, project_dir):
                 model_bounds[2],
                 model_bounds[3] + extra_y,
             )
-            print("Moved the housing {0:.1f} mm up so it clears the tray by 10 mm.".format(extra_y))
+            print("Moved the build {0:.1f} mm up so its nearest point clears the tray by 10 mm.".format(extra_y))
         bed_shift = shared_bed_shift((tray_bounds, model_bounds))
         if bed_shift is None:
             raise RuntimeError("Tray and housing do not fit on the bed together.")

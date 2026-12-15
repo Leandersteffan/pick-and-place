@@ -5,8 +5,8 @@
 import { readStl, writeBinaryStl } from '../io/stl'
 import { deriveContactPoints } from '../model/contactPoints'
 import type { Project } from '../model/project'
-import type { Vec3 } from '../model/spec'
-import { compileSpec, type Body, type Design } from './design'
+import type { ComponentPart, Vec3 } from '../model/spec'
+import { compileSpec, isHousing, partBox, type Design, type Placement } from './design'
 import { cachedLibraryMesh } from './libraryMeshes'
 
 function boxPositions(min: Vec3, max: Vec3): Float32Array {
@@ -35,14 +35,17 @@ function boxPositions(min: Vec3, max: Vec3): Float32Array {
   return Float32Array.from(out)
 }
 
-/** The housing mesh for the viewer: every body as a box, concatenated. Slice unions them properly on the server. */
-function housingPositions(bodies: readonly Body[]): Float32Array {
-  const parts = bodies.map((body) =>
-    boxPositions(
-      { x: Math.min(body.x0, body.x1), y: Math.min(body.y0, body.y1), z: Math.min(body.z0, body.z1) },
-      { x: Math.max(body.x0, body.x1), y: Math.max(body.y0, body.y1), z: Math.max(body.z0, body.z1) },
-    ),
-  )
+function movedMesh(bytes: Uint8Array, part: Placement): Float32Array {
+  const positions = Float32Array.from(readStl(bytes).positions)
+  for (let i = 0; i + 2 < positions.length; i += 3) {
+    positions[i] += part.x
+    positions[i + 1] += part.y
+    positions[i + 2] += part.z
+  }
+  return positions
+}
+
+function concatPositions(parts: Float32Array[]): Float32Array {
   const total = parts.reduce((sum, p) => sum + p.length, 0)
   const out = new Float32Array(total)
   let at = 0
@@ -53,17 +56,38 @@ function housingPositions(bodies: readonly Body[]): Float32Array {
   return out
 }
 
+/** The housing mesh for the viewer: every body, plus any part marked as housing. Slice unions them on the server. */
+function housingPositions(design: Design): Float32Array {
+  const parts = design.bodies.map((body) =>
+    boxPositions(
+      { x: Math.min(body.x0, body.x1), y: Math.min(body.y0, body.y1), z: Math.min(body.z0, body.z1) },
+      { x: Math.max(body.x0, body.x1), y: Math.max(body.y0, body.y1), z: Math.max(body.z0, body.z1) },
+    ),
+  )
+  for (const part of design.parts) {
+    if (!isHousing(part)) continue
+    const real = cachedLibraryMesh(part.libraryId)
+    if (real) {
+      parts.push(movedMesh(real, part))
+      continue
+    }
+    const [x0, y0, z0, x1, y1, z1] = partBox(part)
+    parts.push(boxPositions({ x: x0, y: y0, z: z0 }, { x: x1, y: y1, z: z1 }))
+  }
+  return concatPositions(parts)
+}
+
 export function compileProject(design: Design): { ok: true; project: Project } | { ok: false; error: string } {
   const compiled = compileSpec(design)
   if (!compiled.ok) return compiled
-  if (design.bodies.length === 0) return { ok: false, error: 'Make a housing first.' }
   const spec = compiled.spec
   const files: Record<string, Uint8Array> = {
-    'housing.stl': writeBinaryStl(housingPositions(design.bodies)),
+    'housing.stl': writeBinaryStl(housingPositions(design)),
   }
-  design.parts.forEach((placement, n) => {
-    const part = spec.parts[design.traces.length + n]
-    if (!part || (part.type !== 'pcb' && part.type !== 'print')) return
+  const meshes = spec.parts.filter((part): part is ComponentPart => part.type === 'pcb' || part.type === 'print')
+  design.parts.filter((placement) => !isHousing(placement)).forEach((placement, n) => {
+    const part = meshes[n]
+    if (!part) return
     const real = cachedLibraryMesh(placement.libraryId)
     if (real) {
       const positions = Float32Array.from(readStl(real).positions)

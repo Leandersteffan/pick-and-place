@@ -107,8 +107,71 @@ def slicer_shift(mesh_path, gcode_path):
     return (printed[0] - mesh[0], printed[1] - mesh[1])
 
 
+def _trace_footprint(part):
+    start = part.get("line_from") or {}
+    end = part.get("line_to") or {}
+    try:
+        x0, y0 = float(start["x"]), float(start["y"])
+        x1, y1 = float(end["x"]), float(end["y"])
+        half = float(part.get("width") or 0.0) / 2.0
+    except (KeyError, TypeError, ValueError):
+        return None
+    return (min(x0, x1) - half, min(y0, y1) - half, max(x0, x1) + half, max(y0, y1) + half)
+
+
+def _placed_footprint(part):
+    """XY box of one spec part: a trace includes its width, a part its size, a plug its radius."""
+    kind = part.get("type")
+    if kind in ("trace_cloth", "trace_braid"):
+        return _trace_footprint(part)
+    place = part.get("place") or {}
+    try:
+        x, y = float(place["x"]), float(place["y"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if kind == "plug":
+        try:
+            radius = float(part.get("radius") or 0.0)
+        except (TypeError, ValueError):
+            return None
+        return (x - radius, y - radius, x + radius, y + radius)
+    if kind in ("pcb", "print"):
+        size = part.get("size") or {}
+        try:
+            half_x = float(size["x"]) / 2.0
+            half_y = float(size["y"]) / 2.0
+        except (KeyError, TypeError, ValueError):
+            return None
+        return (x - half_x, y - half_y, x + half_x, y + half_y)
+    return None
+
+
+def assembly_bounds(housing_bounds, parts):
+    """The housing plus every trace and placed part. The gap is measured on this box.
+
+    A trace drawn toward the tray sticks out of the housing. That end is the
+    nearest point of the build, so the housing has to move until that end,
+    not the box, is 10 mm clear of the tray.
+    """
+    boxes = []
+    if housing_bounds:
+        boxes.append(tuple(housing_bounds[:4]))
+    for part in parts or []:
+        box = _placed_footprint(part)
+        if box:
+            boxes.append(box)
+    if not boxes:
+        return None
+    return (
+        min(box[0] for box in boxes),
+        min(box[1] for box in boxes),
+        max(box[2] for box in boxes),
+        max(box[3] for box in boxes),
+    )
+
+
 def housing_clearance(tray_bounds, model_bounds, gap=10.0):
-    """How far to move the housing in +Y so it clears the tray."""
+    """How far to move the build in +Y so its nearest point clears the tray."""
     if not tray_bounds or not model_bounds:
         return 0.0
     x_apart = model_bounds[2] + gap <= tray_bounds[0] or tray_bounds[2] + gap <= model_bounds[0]

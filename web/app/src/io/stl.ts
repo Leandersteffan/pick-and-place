@@ -85,8 +85,21 @@ export function readBinaryStl(bytes: Uint8Array): Mesh {
   return { positions }
 }
 
-/** Reads ASCII or binary STL using the pipeline's detection rule. */
+/**
+ * A binary file whose 80-byte header starts with `solid` (common from CAD) and
+ * whose length is exactly the binary record size. ASCII is not this length.
+ */
+function binaryLengthMatches(bytes: Uint8Array): boolean {
+  if (bytes.length < HEADER_BYTES + 4) return false
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  const count = view.getUint32(HEADER_BYTES, true)
+  if (count <= 0) return false
+  return HEADER_BYTES + 4 + count * RECORD_BYTES === bytes.length
+}
+
+/** Reads ASCII or binary STL. A file whose length matches a binary STL is binary, even when the header says solid. */
 export function readStl(bytes: Uint8Array): Mesh {
+  if (binaryLengthMatches(bytes)) return readBinaryStl(bytes)
   return isAsciiStl(bytes) ? readAsciiStl(bytes) : readBinaryStl(bytes)
 }
 

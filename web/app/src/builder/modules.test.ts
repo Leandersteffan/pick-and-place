@@ -1,11 +1,12 @@
 import { describe, expect, it } from 'vitest'
 import { validateSpec } from '../schema/validate'
+import { builderStore } from './builderStore'
 import { compileProject } from './compileProject'
 import { compileSpec, partContacts, traceRecord, type Body, type Design, type Placement } from './design'
 import { libraryPart } from './library'
-import { activateModule, buildModule, contactOnTopFace, deactivateModule, moduleJson, moduleKind, parseModuleJson, settleModule, topContactAt } from './modules'
+import { activateModule, buildModule, contactOnTopFace, deactivateModule, moduleFromStl, moduleJson, moduleKind, parseModuleJson, settleModule, topContactAt } from './modules'
 import { moduleStore } from './moduleStore'
-import { pocketCutters } from './slice'
+import { boxStl, pocketCutters } from './slice'
 
 describe('module build and settle', () => {
   it('settles the body centre over the origin and the bottom on Z=0', () => {
@@ -184,6 +185,27 @@ describe('module in the builder', () => {
     void moduleStore.getState().save()
     expect(moduleStore.getState().message).toContain('top face')
     expect(libraryPart('OffTop')).toBeUndefined()
+  })
+
+  it('stores an imported STL under its file name so it can be placed', () => {
+    const id = moduleStore.getState().importStl('Widget.stl', boxStl(0, 0, 0, 4, 6, 2))
+    expect(id).toBe('Widget')
+    builderStore.getState().clear()
+    builderStore.getState().placePart(id ?? '')
+    expect(builderStore.getState().parts.map((part) => part.libraryId)).toEqual(['Widget'])
+    expect(builderStore.getState().message).toContain('no contacts')
+    builderStore.getState().clear()
+  })
+
+  it('imports an STL as a part with no contacts, bottom on Z=0', () => {
+    const parsed = moduleFromStl('Blob', boxStl(10, 20, 5, 12, 24, 8))
+    expect(typeof parsed).not.toBe('string')
+    if (typeof parsed === 'string') return
+    expect(parsed.contacts).toEqual([])
+    expect(parsed.box[2]).toBe(0)
+    expect(parsed.box[5]).toBeCloseTo(3)
+    expect(parsed.box[0]).toBeCloseTo(-1)
+    expect(parsed.box[1]).toBeCloseTo(-2)
   })
 
   it('forgets a deleted module', () => {

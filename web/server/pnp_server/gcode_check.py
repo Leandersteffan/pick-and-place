@@ -20,7 +20,7 @@ import re
 import sys
 
 from pnp_server import bridge  # noqa: F401  (puts Designer/Scripts on sys.path)
-from pipeline.geometry import mesh_bounds  # noqa: E402
+from pipeline.geometry import assembly_bounds, mesh_bounds  # noqa: E402
 from pipeline.settings import CONFIG, U1_WIPE_LOCATION  # noqa: E402
 
 BED = (0.5, 1.0, 270.5, 271.0)
@@ -343,6 +343,15 @@ def check(spec, gcode, tray_bounds, housing_bounds, gap=GAP_MM):
         apart = _gap(tray_at, housing_at)
         if apart < gap - TOL:
             errors.append("The tray and the housing are {0:.2f} mm apart on the bed. They have to be at least {1:.0f} mm apart.".format(apart, gap))
+        built = assembly_bounds(housing_bounds, parts)
+        if built and model_shift:
+            build_apart = _gap(tray_at, _moved(built, model_shift))
+            if build_apart < gap - TOL and build_apart < apart - TOL:
+                errors.append(
+                    "A trace or a part comes within {0:.2f} mm of the tray. The nearest point of the build has to be at least {1:.0f} mm clear.".format(
+                        build_apart, gap
+                    )
+                )
     elif parsed.tray_box and parsed.housing_box:
         apart = _gap(parsed.tray_box, parsed.housing_box)
         if apart < gap - PRINT_TOL:
