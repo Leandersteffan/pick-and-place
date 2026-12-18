@@ -71,7 +71,7 @@ Orca slices the 3MF. That is the only slicer. `housing.step` can be a few kiloby
 
 U1 machine profile is the file named by `orca_machine` in `machine.json`. Process and filament are `resources/u1/process.json` and `filament.json`. Bed limits used for the nudge are X 0.5 to 270.5 and Y 1.0 to 271. Firmware for the U1 path is Klipper. Orca's executable is the `orca` path in that same file. `manifold3d` must be installed for the Python named there. The web service reads the same `orca` path when it slices.
 
-Slicing is that Orca call for every printer name. The name still chooses the wipe, the retract, and the bed correction. A Snapmaker U1 name runs the centering shift, the 10 mm housing gap, Klipper, and copies Orca's own start. Any other name, including `prusa xl` and `prusa mini`, skips that shift and wraps the Orca gcode with `resources/gcode_snippets/` (`XL_` or `MINI_` preamble and end). Those snippets are not a slicer.
+Slicing is that Orca call for every printer name. The name chooses the retract and the bed correction. A wipe this program inserts on a U1 calls the printer's own nozzle clean. A Snapmaker U1 name runs the centering shift, the 10 mm housing gap, Klipper, and copies Orca's own start. Any other name, including `prusa xl` and `prusa mini`, skips that shift and wraps the Orca gcode with `resources/gcode_snippets/` (`XL_` or `MINI_` preamble and end). Those snippets are not a slicer.
 
 Orca's `--slice 0` centers each mesh on the bed. Orca may also set the tray down turned by a right angle. Before the shift, the pipeline turns that toolpath back so the plastic matches the mesh, and the 10 mm gap is measured on those meshes. That turn rotates arc offsets as well. After slicing, the shift is the extrusion center minus the mesh center. Only layer moves from the first `;LAYER_CHANGE` until the next `;TYPE:Custom` are shifted. Startup prime is not shifted. Arcs shift X and Y only, not I and J. A `G92` match must not swallow a `G2`. One shared bed nudge is applied to both files. The bed mesh line is rewritten from the housing bounds after that nudge.
 
@@ -98,13 +98,13 @@ The slice checked on 18 Nov 2026, after the cleanup, had two `trace_cloth` parts
 
 ## The printer file
 
-Order: Orca's own start (through, but not including, `PRINT_END`), the tray, one bare `PAUSE`, then the housing with pick-and-place inserted at each part's pause layer. `PauseLayer` empty means a late placement. The real U1 nozzle-clean macros stay in Orca's start, once, before the tray. The later "Nozzle Wipe Sequence" in our own code is `G1 X220 Y15 Z3` and was left as it was.
+Order: Orca's own start (through, but not including, `PRINT_END`), the tray, one bare `PAUSE`, then the housing with pick-and-place inserted at each part's pause layer. `PauseLayer` empty means a late placement. Orca's start is copied as the slicer wrote it, including its own nozzle cleans, once, before the tray. The later "Nozzle Wipe Sequence" in our own code calls `ROUGHLY_CLEAN_NOZZLE_WITH_DISCARD`, then `MOVE_TO_XY_IDLE_POSITION_EXTRUDER`, then `G90`, then one move that names X and Y. The clean leaves relative mode, and the idle move puts that mode back, so the first plain move has to be absolute and has to name X and Y. It does not travel to X 220 Y 15.
 
 Klipper waits are `M104 S{temp} T{tool}` and then `TEMPERATURE_WAIT`. Cool uses `MAXIMUM=target+2`. Heat uses `MINIMUM=target-2`. The `M104` comes before the wait. Filament moves are blocked when the firmware is Klipper, the tracked temperature is known, and it is below 170. Prusa and Marlin still use `M109 R`. Do not call `_EXTRUDER_OFFSET_ACTION_WAIT_COOL_T0`. Startup `M109` lines belong to Orca's start, not to the pick waits.
 
 Temperatures and offsets live in `settings.py`. Trace cloth cools to 180 and heats to 210, with place and pick Z offsets of -0.3. Trace braid cools to 160. A plug cools to 140. A pcb cools to 100, heats to 210, places 1 mm below the recorded Z, steps aside by 1 mm, then does prinjection (hover +5, inject -1.4, swipe -0.4). A generic print cools to 50 and heats to 230. Tamp depths: type 0 end 0.6, type 1 trace-trace 1.8, type 2 trace-plug 2.8, type 3 trace-pcb 2.3.
 
-Our wipe location for the U1 is `(220, 15, 3)`. Retract used around that move is 0.8. `writer.firmware` is `"klipper"` when the printer name is a Snapmaker U1, and that is set before the startup is copied. Orca is the slicer either way.
+`U1_WIPE_LOCATION` `(220, 15, 3)` stays in `settings.py` so older files still match. A new U1 file does not travel there. Retract after the clean is 0.8. `writer.firmware` is `"klipper"` when the printer name is a Snapmaker U1, and that is set before the startup is copied. Orca is the slicer either way.
 
 ## spec.json
 

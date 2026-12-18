@@ -45,6 +45,14 @@ export interface AxisWords { x: boolean; y: boolean; z: boolean; e: boolean }
 
 const XY_EPS = 1e-6
 
+/** Bed wipe spots the old files still travel to. A macro wipe never lands on one. */
+function isCoordinateWipeSpot(x: number, y: number): boolean {
+  if (Math.abs(y - 15) < 0.6 && x >= 219.5 && x <= 250.5) return true
+  if (Math.abs(y + 8) < 0.6 && Math.abs(x - 225) < 1) return true
+  if (Math.abs(y + 3) < 0.6 && Math.abs(x - 150) < 1) return true
+  return false
+}
+
 /** Classifies one source command (all pieces of an arc get the same type). */
 export function classify(m: RawMove, s: ParserState): MoveType {
   if (s.wipe) return 'wipe'
@@ -115,6 +123,13 @@ export class ContextMachine {
   }
 
   classifyMove(m: RawMove): MoveType {
+    // A printer-macro wipe has no coordinate scrub. The next move that is not a
+    // bed wipe spot is the pick, and it keeps its own type. The old bed wipe
+    // still travels to X 220 Y 15, or to a Prusa wipe spot, and stays a wipe.
+    const w = this.state.wipe
+    if (w !== null && w.phase === 'approach' && m.xyWords && !isCoordinateWipeSpot(m.x1, m.y1)) {
+      this.endWipe()
+    }
     return classify(m, this.state)
   }
 

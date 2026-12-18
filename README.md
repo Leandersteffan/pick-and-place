@@ -51,7 +51,7 @@ The housing has to be one closed solid on the layer `Default`. A box left on `Tr
 
 Press Slice. The printer file is `output/combined_output.gcode`.
 
-The printer name defaults to `snapmaker u1` when that input is empty. That is the printer this project is set up for.
+The printer name defaults to `snapmaker u1` when that input is empty. That is the printer this project is set up for. On that printer, a wipe this program inserts calls the printer's own nozzle clean, then the idle move, then `G90`, then one move that names X and Y. It does not travel to the right-hand spot at X 220 Y 15. Orca's start is copied unchanged.
 
 ## Look at a finished print
 

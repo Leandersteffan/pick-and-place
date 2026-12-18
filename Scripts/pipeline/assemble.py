@@ -5,6 +5,14 @@ import re
 
 from gcode_writer import GcodeWriter
 from pipeline.settings import CONFIG, PART_START_EXTRA_PRIME, PART_START_Z_HOP, PLACE_HOVER_DWELL_TIME_MS
+from pipeline.slicer import is_u1
+
+# The printer's own nozzle clean. It parks at this machine's discard position, so the
+# point is not written here. The clean leaves the axes in relative mode. Orca's own
+# start leaves that station with the idle move, then sends G90 before a plain travel.
+U1_NOZZLE_CLEAN = "ROUGHLY_CLEAN_NOZZLE_WITH_DISCARD"
+U1_DISCARD_MOVE = "MOVE_TO_DISCARD_FILAMENT_POSITION"
+U1_IDLE_MOVE = "MOVE_TO_XY_IDLE_POSITION_EXTRUDER"
 
 
 class Vec(object):
@@ -65,9 +73,42 @@ def _merge_config(base_config, overrides):
     return merged
 
 
-def _wipe(writer, location, retract_amount):
+def _u1_park(writer):
+    """Park at the discard chute and leave absolute mode on.
+
+    The chute move is absolute inside the firmware, then it restores the mode from
+    before the call. G90 makes the next plain line absolute. No travel is written
+    here. A line that does not name X and Y is planned from the old coordinate.
+    """
+    writer.write_line(U1_DISCARD_MOVE)
+    writer.write_line("G90")
+
+
+def _u1_leave_station(writer, z):
+    """Leave the chute the way Orca leaves it, then travel in absolute mode.
+
+    The clean ends in relative mode. The idle move goes absolute for its own
+    travel and then puts relative mode back. The first plain move is therefore
+    G90, and it names X and Y of the last real point. A retract or a Z-only
+    line in that spot is planned from the old coordinate.
+    """
+    x = writer.state.position.x
+    y = writer.state.position.y
+    writer.write_line(U1_IDLE_MOVE)
+    writer.write_line("G90")
+    if x is None or y is None:
+        return
+    writer.move_to(x=x, y=y, z=z, feedrate=24000)
+
+
+def _wipe(writer, location, retract_amount, u1=False):
     writer.comment("Nozzle Wipe Sequence")
     wx, wy, wz = location
+    if u1:
+        writer.write_line(U1_NOZZLE_CLEAN)
+        _u1_leave_station(writer, max(writer.state.current_z, wz + 10))
+        writer.retract(amount=retract_amount)
+        return
     writer.move_to(x=wx, y=wy, z=wz + 10, feedrate=24000)
     writer.move_to(z=wz, feedrate=24000)
     writer.extrude(amount=10.0, feedrate=2400)
@@ -80,8 +121,9 @@ def _wipe(writer, location, retract_amount):
     writer.move_to(z=wz + 10, feedrate=24000)
 
 
-def _pick_and_place(writer, part, wipe_location, retract_amount, tray_shift, model_shift):
+def _pick_and_place(writer, part, wipe_location, retract_amount, tray_shift, model_shift, u1=False):
     cfg = _merge_config(CONFIG[part.kind], part.Overrides)
+    parked = False
     writer.comment("=== Pick and Place: {0} ===".format(part.kind.upper()))
     pick_pt = _moved(part.PickPt, tray_shift)
     place_pt = _moved(part.PlacePt, model_shift)
@@ -89,7 +131,7 @@ def _pick_and_place(writer, part, wipe_location, retract_amount, tray_shift, mod
 
     writer.move_to(z=writer.state.current_z + 10, feedrate=cfg["z_lift_feedrate"])
     writer.write_line("M107")
-    _wipe(writer, wipe_location, retract_amount)
+    _wipe(writer, wipe_location, retract_amount, u1)
 
     writer.comment("Pick Sequence")
     writer.move_to(x=pick_pt.X, y=pick_pt.Y, feedrate=cfg["travel_feedrate"])
@@ -129,8 +171,12 @@ def _pick_and_place(writer, part, wipe_location, retract_amount, tray_shift, mod
         writer.move_to(z=place_pt.Z + 10, feedrate=cfg["z_lift_feedrate"])
         wx, wy, wz = wipe_location
         writer.comment("Traveling to wipe station to release...")
-        writer.move_to(x=wx, y=wy, z=wz + 10, feedrate=cfg["travel_feedrate"])
-        writer.move_to(z=wz, feedrate=cfg["z_lift_feedrate"])
+        if u1:
+            _u1_park(writer)
+            parked = True
+        else:
+            writer.move_to(x=wx, y=wy, z=wz + 10, feedrate=cfg["travel_feedrate"])
+            writer.move_to(z=wz, feedrate=cfg["z_lift_feedrate"])
         writer.set_extruder_temp(cfg["place_heat_temp"], wait=True)
     elif part.kind == "print":
         writer.move_to(z=place_pt.Z + cfg["place_preheat_height"], feedrate=cfg["z_lift_feedrate"])
@@ -158,7 +204,8 @@ def _pick_and_place(writer, part, wipe_location, retract_amount, tray_shift, mod
 
     if part.kind == "pcb" and part.PrinjectionPoints:
         writer.comment("Starting Prinjection Sequence for PCB holes")
-        _wipe(writer, wipe_location, retract_amount)
+        _wipe(writer, wipe_location, retract_amount, u1)
+        parked = False
         prinjection_cfg = cfg["prinjection"]
         writer.write_line("M106")
         writer.unretract(amount=retract_amount)
@@ -213,7 +260,11 @@ def _pick_and_place(writer, part, wipe_location, retract_amount, tray_shift, mod
         writer.move_to(z=place_pt.Z + 10, feedrate=cfg.get("post_place_lift_feedrate", cfg["z_lift_feedrate"]))
         wx, wy, _wz = wipe_location
         writer.comment("Moving to wipe location before adjusting temp...")
-        writer.move_to(x=wx, y=wy, feedrate=cfg["travel_feedrate"])
+        if u1:
+            _u1_park(writer)
+            parked = True
+        else:
+            writer.move_to(x=wx, y=wy, feedrate=cfg["travel_feedrate"])
         writer.comment("Cooling down to wipe temp ({0})...".format(cfg.get("wipe_temp", 210)))
         writer.set_extruder_temp(cfg.get("wipe_temp", 210), wait=True)
     else:
@@ -221,6 +272,9 @@ def _pick_and_place(writer, part, wipe_location, retract_amount, tray_shift, mod
         writer.move_to(z=place_pt.Z + 2, feedrate=cfg["z_lift_feedrate"])
 
     if tamp_pts:
+        if parked:
+            _u1_leave_station(writer, writer.state.current_z)
+            parked = False
         writer.comment("Tamping {0} Points".format(len(tamp_pts)))
         tamp_cfg = CONFIG["tamping"]
         for tamp_pt in tamp_pts:
@@ -258,6 +312,7 @@ def _pick_and_place(writer, part, wipe_location, retract_amount, tray_shift, mod
 
 def assemble(spec, parts, output_dir, project_dir, setup_gcode, part_gcode, final_output, wipe_location, retract_amount, tray_shift, model_shift, use_orca, file_prefix):
     snippet_dir = os.path.join(project_dir, "resources", "gcode_snippets")
+    u1 = bool(use_orca) and is_u1(spec.get("printer", ""))
     with GcodeWriter(final_output) as writer:
         if use_orca:
             writer.firmware = "klipper"
@@ -280,7 +335,7 @@ def assemble(spec, parts, output_dir, project_dir, setup_gcode, part_gcode, fina
         last_setup_z = writer.state.current_z
         writer.pause()
         post_pause_position = writer.state.position
-        _wipe(writer, wipe_location, retract_amount)
+        _wipe(writer, wipe_location, retract_amount, u1)
         writer.move_to(
             x=post_pause_position.x,
             y=post_pause_position.y,
@@ -303,9 +358,9 @@ def assemble(spec, parts, output_dir, project_dir, setup_gcode, part_gcode, fina
             writer.set_pressure_advance(extruder=saved_pa[0], value=0.0)
             for index, part in group:
                 writer.comment("Placing {0} #{1}".format(part.kind.upper(), index + 1))
-                _pick_and_place(writer, part, wipe_location, retract_amount, tray_shift, model_shift)
+                _pick_and_place(writer, part, wipe_location, retract_amount, tray_shift, model_shift, u1)
                 completed.add(index)
-            _wipe(writer, wipe_location, retract_amount)
+            _wipe(writer, wipe_location, retract_amount, u1)
             writer.move_to(x=saved_position.x, y=saved_position.y, z=saved_position.z + 10, feedrate=6000)
             writer.unretract(amount=retract_amount)
             writer.set_pressure_advance(extruder=saved_pa[0], value=saved_pa[1], time_range=saved_pa[2])

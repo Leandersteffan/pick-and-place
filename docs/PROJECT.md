@@ -92,7 +92,7 @@ The U1 machine profile is the file named by `orca_machine` in `machine.json`. Pr
 
 `machine.json` is the only source for a program outside the Designer folder. Keys are `platform` (`windows` or `mac`), `python`, `orca`, and `orca_machine`. `platform` has to match this computer. There is no `prusa` key and no search of Program Files. `machine.json` is gitignored. `machine.example.json` is the template.
 
-Slicing is that Orca call for every printer name. The name still chooses the wipe, the retract, and the bed correction. A Snapmaker U1 name runs the centering shift, the 10 mm housing gap, Klipper, and copies Orca's own start. Any other name, including `prusa xl` and `prusa mini`, skips that shift and wraps the Orca gcode with `resources/gcode_snippets/`. Those snippets are not a slicer. An empty printer name in the spec is written as `snapmaker u1`.
+Slicing is that Orca call for every printer name. The name chooses the retract and the bed correction. A wipe this program inserts on a U1 calls the printer's own nozzle clean. A Snapmaker U1 name runs the centering shift, the 10 mm housing gap, Klipper, and copies Orca's own start. Any other name, including `prusa xl` and `prusa mini`, skips that shift and wraps the Orca gcode with `resources/gcode_snippets/`. Those snippets are not a slicer. An empty printer name in the spec is written as `snapmaker u1`.
 
 Dependencies to have on the machine:
 
@@ -170,7 +170,7 @@ Live numbers are in `Scripts/pipeline/settings.py`:
 | `pcb` | 100 | 210 | Place Z offset -1.0, step aside 1.0, then prinjection |
 | `print` | 50 | 230 | Place side offset 3.0 |
 
-Prinjection for a pcb: hover +5 mm, inject -1.4, swipe -0.4. Tamp depths: type 0 end 0.6, type 1 trace-trace 1.8, type 2 trace-plug 2.8, type 3 trace-pcb 2.3. The U1 wipe spot in our own code is `(220, 15, 3)`. Retract around that move is 0.8.
+Prinjection for a pcb: hover +5 mm, inject -1.4, swipe -0.4. Tamp depths: type 0 end 0.6, type 1 trace-trace 1.8, type 2 trace-plug 2.8, type 3 trace-pcb 2.3. A new U1 file does not travel to the wipe spot `(220, 15, 3)`. That point stays in `settings.py` so older files still match. The wipes this program inserts call `ROUGHLY_CLEAN_NOZZLE_WITH_DISCARD`, then `MOVE_TO_XY_IDLE_POSITION_EXTRUDER`, then `G90`, then one move that names X and Y. A heat or cool park calls `MOVE_TO_DISCARD_FILAMENT_POSITION` and waits there, with no travel until the next move that names X and Y. Orca's start is copied unchanged. Retract after that return is 0.8.
 
 Do not "fix" a trace tamp that goes slightly below the bed. The printed part did the same kind of move. A far tamp can sit a few millimetres past the housing when the trace line is drawn longer than the box. That is the drawing.
 
