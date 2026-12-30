@@ -3,6 +3,7 @@ import { readStl } from '../io/stl'
 import { builderStore } from './builderStore'
 import { itemBoxes } from './BuilderScene'
 import { compileProject } from './compileProject'
+import { designContacts, partContacts, traceRecord } from './design'
 import { boxStl, pocketCutters } from './slice'
 
 function reset() {
@@ -31,6 +32,51 @@ describe('select and move', () => {
     after.undo()
     expect(builderStore.getState().parts[0].x).toBeCloseTo(part.x)
     expect(builderStore.getState().bodies[0].x0).toBeCloseTo(0)
+  })
+
+  it('pulls one trace end along its trace, and the trace stays straight and on its height', () => {
+    const s = builderStore.getState
+    s().makeHousing()
+    s().placePart('Sequin')
+    const contact = partContacts(s().parts[0])[0]
+    s().setTool('trace')
+    s().clickTrace(contact.x, contact.y, contact.z)
+    s().clickTrace(contact.x - 8, contact.y, contact.z)
+    const trace = s().traces[0]
+    const printed = () => {
+      const built = traceRecord(s().traces[0], designContacts(s()), s().traces)
+      return built.ok ? built.part : null
+    }
+    expect(printed()?.place.z).toBeCloseTo(contact.z + 0.2)
+
+    s().select({ kind: 'trace-end', id: trace.id, end: 1 })
+    expect(s().message).toContain('Trace end')
+    s().armHistory()
+    s().dragSelection(-1, 3)
+    s().dragSelection(-5, 2)
+    s().commitArmed()
+    expect(s().traces[0]).toMatchObject({ x0: trace.x0, y0: trace.y0, y1: trace.y1 })
+    expect(s().traces[0].x1).toBeCloseTo(trace.x1 - 5)
+    expect(printed()?.place.z).toBeCloseTo(contact.z + 0.2)
+    s().undo()
+    expect(s().traces[0]).toEqual(trace)
+
+    // Pulled past the contact, the trace must not drop into the part.
+    s().select({ kind: 'trace-end', id: trace.id, end: 0 })
+    s().moveSelection(2, 0, 0)
+    expect(s().traces[0].x0).toBeCloseTo(trace.x0 + 2)
+    expect(printed()?.place.z).toBeCloseTo(contact.z + 0.2)
+    s().undo()
+
+    // It stops before the other end instead of turning around.
+    s().moveSelection(-20, 0, 0)
+    expect(s().traces[0].x0).toBeCloseTo(trace.x1 + 1)
+    expect(printed()).not.toBeNull()
+    s().undo()
+
+    s().moveSelection(0, 2, 0)
+    expect(s().message).toContain('runs along X')
+    expect(s().traces[0]).toEqual(trace)
   })
 
   it('gives every item a box for the selection window', () => {

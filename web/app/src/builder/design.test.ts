@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import type { ComponentPart, TracePart } from '../model/spec'
 import { validateSpec } from '../schema/validate'
 import { builderStore } from './builderStore'
 import { compileProject } from './compileProject'
@@ -19,10 +20,14 @@ import {
   snapHeight,
   traceRecord,
   type Body,
+  type Design,
   type Placement,
 } from './design'
-import { bodyStl, meshBounds, meshVolume } from './slice'
-import { readStl } from '../io/stl'
+import { housingHit, housingTopAt, partHit } from './housingSurface'
+import { registerLibraryPart, unregisterLibraryPart } from './library'
+import { forgetLibraryMesh, preloadLibraryMesh } from './libraryMeshes'
+import { bodyStl, boxStl, meshBounds, meshVolume, pocketCutters } from './slice'
+import { readStl, writeBinaryStl } from '../io/stl'
 
 const sequin: Placement = { id: 's', libraryId: 'Sequin', x: 10, y: 6, z: 0 }
 
@@ -321,6 +326,142 @@ describe('builder design', () => {
       parts: [{ ...sequin, housing: true }],
     })
     expect(seat.z).toBeCloseTo(0.4)
+  })
+
+  it('finds the clicked surface of an imported housing, on a whole layer', () => {
+    preloadLibraryMesh('Step', 'body', new Uint8Array([...boxStl(-5, -5, 0, 5, 5, 2.43)]))
+    const parts = [{ id: 'h', libraryId: 'Step', x: 20, y: 10, z: 1, housing: true }]
+    try {
+      expect(housingTopAt(parts, 22, 12)).toEqual({ x: 22, y: 12, z: 3.4 })
+      expect(housingTopAt(parts, 40, 12)).toBeNull()
+      const side = housingHit(parts, { x: 0, y: 10.5, z: 2 }, { x: 1, y: 0, z: 0 })
+      expect(side?.x).toBeCloseTo(15)
+      expect(housingTopAt([{ ...parts[0], housing: false }], 22, 12)).toBeNull()
+    } finally {
+      forgetLibraryMesh('Step')
+    }
+  })
+
+  describe('the shape of a part decides what goes in first', () => {
+    // Hat: a wide rim up to Z 1.2 with contacts left and right, and a higher middle up to Z 3.
+    // Mushroom: a narrow stem up to Z 1.2 under a wide head, with contacts on the lower face of the head.
+    const soup = (...boxes: number[][]) => writeBinaryStl(Float32Array.from(boxes.flatMap(([a, b, c, d, e, f]) => [...readStl(boxStl(a, b, c, d, e, f)).positions])))
+    const shapes: Record<string, Uint8Array> = {
+      Hat: soup([-4, -2.5, 0, 4, 2.5, 1.2], [-1.5, -2.5, 1.2, 1.5, 2.5, 3]),
+      Mushroom: soup([-1.5, -2.5, 0, 1.5, 2.5, 1.2], [-4, -2.5, 1.2, 4, 2.5, 3]),
+      Tower: soup([-4, -2.5, 0, 4, 2.5, 1.2], [-1.5, -2.5, 1.2, 1.5, 2.5, 6]),
+      Shelf: soup([-4, -2.5, 0, 4, 2.5, 1.2], [-4, -2.5, 2, 4, 2.5, 3]),
+    }
+    beforeEach(() => {
+      for (const [id, bytes] of Object.entries(shapes)) {
+        preloadLibraryMesh(id, 'body', bytes)
+        preloadLibraryMesh(id, 'subtract', bytes)
+        registerLibraryPart({ id, file: '', kind: 'pcb', box: [-4, -2.5, 0, 4, 2.5, id === 'Tower' ? 6 : 3], contacts: [[-3, 0, 1.2], [3, 0, 1.2]] })
+      }
+    })
+    afterEach(() => {
+      for (const id of Object.keys(shapes)) {
+        unregisterLibraryPart(id)
+        forgetLibraryMesh(id)
+      }
+    })
+    const at = (libraryId: string, more: Partial<Design> = {}): Design => ({
+      bodies: [body(0, 0, 0, 24, 12, 5)],
+      groups: [],
+      parts: [{ id: 'p', libraryId, x: 12, y: 6, z: 0.4 }],
+      traces: [{ id: 't', x0: 9, y0: 6, z0: 1.6, x1: 3, y1: 6, z1: 1.6 }],
+      vias: [],
+      ...more,
+    })
+    const order = (design: Design) => {
+      const built = compileSpec(design)
+      if (!built.ok) throw new Error(built.error)
+      return built.spec.parts.map((part) => [part.type, part.pause_layer])
+    }
+
+    it('puts the part in first and then the trace on a contact beside its higher middle', () => {
+      const design = at('Hat')
+      expect(order(design)).toEqual([['pcb', 18], ['trace_cloth', 18]])
+      const built = compileSpec(design)
+      if (!built.ok) return
+      const trace = built.spec.parts[1] as TracePart
+      expect(trace.place.z).toBeCloseTo(1.8)
+      expect(trace.tamps?.map((tamp) => tamp.type)).toEqual([0, 3, 0])
+      // The free end stops before the higher middle, which starts at X 10.5.
+      expect(Math.max(trace.line_from.x, trace.line_to.x)).toBeLessThan(10.5)
+      const part = built.spec.parts[0] as ComponentPart
+      expect(part.prinjection).toHaveLength(2)
+      expect(part.prinjection![0].overrides?.prinjection_swipe_z_offset).toBeCloseTo(2.2)
+      expect(validateSpec(built.spec)).toEqual({ valid: true, errors: [] })
+    })
+
+    it('puts the trace in first when the contact faces down', () => {
+      const design = at('Mushroom')
+      expect(order(design)).toEqual([['trace_cloth', 9], ['print', 18]])
+      const built = compileSpec(design)
+      if (!built.ok) return
+      const trace = built.spec.parts[0] as TracePart
+      // The part rests on the trace, so its top is the contact and nothing is pushed into the contact from above.
+      expect(trace.place.z).toBeCloseTo(1.6)
+      expect(trace.tamps?.every((tamp) => tamp.type === 0)).toBe(true)
+      expect((built.spec.parts[1] as ComponentPart).prinjection).toBeUndefined()
+      expect(validateSpec(built.spec)).toEqual({ valid: true, errors: [] })
+    })
+
+    it('puts one part in after and one part in before the same trace layer', () => {
+      const design = at('Hat')
+      design.parts.push({ id: 'q', libraryId: 'Mushroom', x: 12, y: 20, z: 0.4 })
+      design.traces.push({ id: 'u', x0: 9, y0: 20, z0: 1.6, x1: 3, y1: 20, z1: 1.6 })
+      expect(order(design)).toEqual([['trace_cloth', 9], ['pcb', 18], ['print', 18], ['trace_cloth', 18]])
+    })
+
+    it('refuses only a contact with the part above it and below it', () => {
+      const built = compileSpec(at('Shelf'))
+      expect(built.ok).toBe(false)
+      if (!built.ok) expect(built.error).toContain('cannot get there from above')
+    })
+
+    it('lets a via on a side contact wait for the part as well', () => {
+      const via = { id: 'v', x: 9, y: 6, z: 1.6 }
+      // Its own top is above the Hat, so the height alone is enough. Beside the Tower it has to wait.
+      expect(order(at('Hat', { traces: [], vias: [via] }))).toEqual([['plug', 23], ['pcb', 18]])
+      expect(order(at('Tower', { traces: [], vias: [via] }))).toEqual([['pcb', 33], ['plug', 33]])
+    })
+
+    it('leaves the housing open above a trace that waits, and cuts nothing more for one that does not', async () => {
+      const names = async (design: Design) => {
+        const project = compileProject(design)
+        if (!project.ok) throw new Error(project.error)
+        const cutters = await pocketCutters(design, project.project)
+        if (typeof cutters === 'string') throw new Error(cutters)
+        return cutters
+      }
+      const hat = await names(at('Hat'))
+      expect(hat.map((cutter) => cutter.name)).toEqual(['opening-1.stl', 'groove-1.stl', 'Hat-p.stl'])
+      const box = meshBounds(readStl(hat[0].bytes).positions)
+      expect(box.min[2]).toBeCloseTo(1.6)
+      expect(box.max[2]).toBeCloseTo(3.4)
+      // Room for the nozzle at the sides, and only a little past the end, so a trace near the edge does not open the outer wall.
+      expect(box.min[0]).toBeCloseTo(1.25)
+      expect(box.min[1]).toBeCloseTo(3.1)
+      expect((await names(at('Mushroom'))).map((cutter) => cutter.name)).toEqual(['groove-0.stl', 'Mushroom-p.stl'])
+    })
+
+    it('finds the contact of a part inside a housing before the housing around it', () => {
+      preloadLibraryMesh('Case', 'body', boxStl(-10, -8, 0, 10, 8, 6))
+      const parts = [
+        { id: 'h', libraryId: 'Case', x: 12, y: 6, z: 0, housing: true },
+        { id: 'p', libraryId: 'Hat', x: 12, y: 6, z: 0.4 },
+      ]
+      try {
+        const hit = partHit(parts, { x: 9.2, y: 6.1, z: 30 }, { x: 0, y: 0, z: -1 })
+        expect(hit?.part.id).toBe('p')
+        expect(hit?.contact).toMatchObject({ x: 9, y: 6, z: 1.6 })
+        expect(partHit(parts, { x: 3, y: 6, z: 30 }, { x: 0, y: 0, z: -1 })).toBeNull()
+      } finally {
+        forgetLibraryMesh('Case')
+      }
+    })
   })
 
   it('seats a via anywhere on a trace, and stands it on that surface', () => {

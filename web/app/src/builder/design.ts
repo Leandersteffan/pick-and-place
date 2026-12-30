@@ -5,6 +5,7 @@
 import { roundHalfEven, TRACE_HEIGHT, TRACE_SIDE_OFFSET, TRACE_WIDTH } from '../editor/commands'
 import type { ComponentPart, PlugPart, Spec, TracePart, Vec3 } from '../model/spec'
 import { libraryPart } from './library'
+import { contactSide, freeRun, isBuiltIn, overlapWith, type Footprint } from './partSurface'
 
 /** Grasshopper plugRadius panel and plugHeight slider. The click is the top. */
 export const VIA_RADIUS = 0.95
@@ -152,7 +153,7 @@ export function placementCenter(design: { bodies: readonly Housing[]; parts: rea
   for (const part of design.parts) {
     if (!isHousing(part)) continue
     const [x0, y0, z0, x1, y1, z1] = partBox(part)
-    boxes.push({ id: part.id, radius: 0, x0, y0, z0, x1, y1, z1 })
+    boxes.push({ x0, y0, z0, x1, y1, z1 })
   }
   return bodiesCenter(boxes)
 }
@@ -161,6 +162,11 @@ let bodySeq = 0
 export function nextBodyId(): string {
   bodySeq += 1
   return `body-${bodySeq}`
+}
+
+/** New body ids start above this number, for a drawing that came back after a reload. */
+export function skipBodyIds(highest: number): void {
+  bodySeq = Math.max(bodySeq, highest)
 }
 
 /** Grows a drawn box into a sharp body with a fresh id. */
@@ -254,13 +260,23 @@ export function partBox(part: Placement): [number, number, number, number, numbe
   return [x0 + part.x, y0 + part.y, z0 + part.z, x1 + part.x, y1 + part.y, z1 + part.z]
 }
 
-export function partContacts(part: Placement): Vec3[] {
-  const lib = libraryPart(part.libraryId)
-  if (!lib) return []
-  return lib.contacts.map(([x, y, z]) => ({ x: x + part.x, y: y + part.y, z: z + part.z }))
+/** A contact in the drawing. `side` is only there when it cannot be reached from above. */
+export interface Contact extends Vec3 {
+  side?: 'under' | 'covered'
 }
 
-export function designContacts(design: Design): Vec3[] {
+export function partContacts(part: Placement): Contact[] {
+  const lib = libraryPart(part.libraryId)
+  if (!lib) return []
+  return lib.contacts.map(([x, y, z]) => {
+    const contact: Contact = { x: x + part.x, y: y + part.y, z: z + part.z }
+    const side = isHousing(part) ? 'top' : contactSide(part.libraryId, { x, y, z })
+    if (side !== 'top') contact.side = side
+    return contact
+  })
+}
+
+export function designContacts(design: Design): Contact[] {
   return design.parts.flatMap(partContacts)
 }
 
@@ -329,7 +345,8 @@ export function nearestTracePoint(x: number, y: number, traces: readonly TraceEn
 
 /**
  * Where a new via attaches. A click near a trace sits on that trace, anywhere
- * along it. A click on a housing sits on the housing top. Otherwise it sits
+ * along it. A click on a drawn box sits on the box top. On an imported housing
+ * the scene passes the point of the surface that was clicked. Otherwise it sits
  * at the click height. The plug then stands on that surface.
  */
 export function seatVia(x: number, y: number, z: number, design: { traces: readonly TraceEnds[]; bodies: readonly Body[]; parts?: readonly Placement[] }): { x: number; y: number; z: number } {
@@ -383,8 +400,9 @@ function endMeetsTrace(x: number, y: number, ends: TraceEnds, siblings: readonly
 /** One trace record, or an error. `ends` is the clicked line, before the extension. An end that meets another trace extends by half the width, to the outer edge of that trace, and not past it. */
 export function traceRecord(
   ends: TraceEnds,
-  contacts: readonly Vec3[],
+  contacts: readonly Contact[],
   siblings: readonly TraceEnds[] = [],
+  parts: readonly Placement[] = [],
 ): { ok: true; part: TracePart } | { ok: false; error: string } {
   const direction = unit(ends.x0, ends.y0, ends.x1, ends.y1)
   if (!direction) return { ok: false, error: 'A trace is too short.' }
@@ -396,7 +414,8 @@ export function traceRecord(
   let z = ends.z0 >= ends.z1 ? ends.z0 : ends.z1
   for (const contact of contacts) {
     if (Math.hypot(contact.x - ends.x0, contact.y - ends.y0) <= 0.5 || Math.hypot(contact.x - ends.x1, contact.y - ends.y1) <= 0.5) {
-      const raised = contact.z + TRACE_HEIGHT
+      // A contact that faces down rests on the trace, so there the top of the trace is the contact.
+      const raised = contact.side === 'under' ? contact.z : contact.z + TRACE_HEIGHT
       if (raised > z) z = raised
     }
   }
@@ -405,8 +424,12 @@ export function traceRecord(
   const meet1 = endMeetsTrace(ends.x1, ends.y1, ends, siblings)
   // Half the width lands on the other trace's outer edge. The extra 0.15 is only for a free end.
   const joined = TRACE_WIDTH / 2
-  const ext0 = meet0 ? joined : extension
-  const ext1 = meet1 ? joined : extension
+  // Beside a contact on a lower face, the higher part of the same part can stand in the way of a free end.
+  const solid = parts.filter((part) => !isHousing(part))
+  const free = (x: number, y: number, dx: number, dy: number) =>
+    solid.length === 0 ? extension : freeRun(solid, x, y, dx, dy, z - TRACE_HEIGHT, z, TRACE_WIDTH / 2, extension)
+  const ext0 = meet0 ? joined : free(ends.x0, ends.y0, -ux, -uy)
+  const ext1 = meet1 ? joined : free(ends.x1, ends.y1, ux, uy)
   const fromX = ends.x0 - ux * ext0
   const fromY = ends.y0 - uy * ext0
   const toX = ends.x1 + ux * ext1
@@ -419,7 +442,7 @@ export function traceRecord(
   const top = z
   const bottom = z - TRACE_HEIGHT - 0.01
   for (const contact of contacts) {
-    if (contact.z > top || contact.z < bottom) continue
+    if (contact.side || contact.z > top || contact.z < bottom) continue
     const gap = segmentGap(contact.x, contact.y, fromX, fromY, toX, toY)
     if (gap === null || gap >= TRACE_WIDTH / 2 + 0.001) continue
     tamps.push({ x: contact.x, y: contact.y, z, type: 3 })
@@ -441,6 +464,106 @@ export function traceRecord(
   }
   if (kept.length > 0) part.tamps = kept
   return { ok: true, part }
+}
+
+/** Something laid in the housing, and the moment it goes in. */
+export interface Turn {
+  layer: number
+  /** It shares its layer with a part that has to be in first, so it stands behind that part in the spec. */
+  last: boolean
+  /** Said when it may not lie flat. */
+  note?: string
+}
+
+/**
+ * When a trace or a via goes in. Everything comes from above, so where a part
+ * is below it, that part has to be in first, and it waits for the layer of the
+ * part. Where the part is above it, it has to be in before the part. This is
+ * read from the shape of the part at the places where the two overlap, not from
+ * the height of the part. The built-in parts have their contacts on top, so the
+ * height alone is right for them.
+ */
+export function turnOf(print: Footprint, parts: readonly Placement[], what: 'trace' | 'via'): Turn | { error: string } {
+  const natural = pauseLayerOf(print.top)
+  let layer = natural
+  let note: string | undefined
+  const below: Placement[] = []
+  const above: Placement[] = []
+  for (const part of parts) {
+    if (isHousing(part) || isBuiltIn(part.libraryId)) continue
+    const overlap = overlapWith(part, print)
+    if (!overlap) continue
+    const touched = partContacts(part).filter(
+      (contact) =>
+        contact.x >= print.x0 && contact.x <= print.x1 && contact.y >= print.y0 && contact.y <= print.y1 &&
+        contact.z >= print.bottom - 0.12 && contact.z <= print.top + 0.12,
+    )
+    if (touched.some((contact) => contact.side === 'covered')) {
+      return { error: `This ${what} is on a contact of ${part.libraryId} that has the part below it and above it, so it cannot get there from above.` }
+    }
+    const under = touched.some((contact) => contact.side === 'under')
+    const open = touched.some((contact) => !contact.side)
+    if (under && open) return { error: `This ${what} touches ${part.libraryId} from below and from above, so it can go in neither before nor after that part. Use two.` }
+    if (under && print.top < LAYER_MM - 1e-6) {
+      return { error: `The contact of ${part.libraryId} faces down at Z ${round2(print.top)}, so there is no room for a ${what} under it. Select the part and press Page Up.` }
+    }
+    if (overlap.inside || (overlap.below > 0 && overlap.above > 0)) note = `It meets a higher part of ${part.libraryId}, so it may not lie flat there.`
+    if (open || (!under && overlap.below > overlap.above)) below.push(part)
+    else if (under || overlap.above > 0) above.push(part)
+  }
+  for (const part of below) layer = Math.max(layer, pauseLayerOf(partBox(part)[5]))
+  const last = below.some((part) => pauseLayerOf(partBox(part)[5]) === layer)
+  for (const part of above) {
+    const own = pauseLayerOf(partBox(part)[5])
+    if (own > layer || (own === layer && !last)) continue
+    return { error: `This ${what} has to wait for ${below[0].libraryId} and still go in before ${part.libraryId}. Move one of the two parts in Z.` }
+  }
+  return note ? { layer, last, note } : { layer, last }
+}
+
+/** The height the housing is printed to when something goes in at this layer. */
+export function printedTop(layer: number): number {
+  return Math.round((layer - 1) * LAYER_MM * 1000) / 1000
+}
+
+/** One trace as it is sliced: its record, with the layer it goes in at. */
+export function placedTrace(ends: TraceEnds, design: Design): { ok: true; part: TracePart; turn: Turn } | { ok: false; error: string } {
+  const built = traceRecord(ends, designContacts(design), design.traces, design.parts)
+  if (!built.ok) return built
+  const { line_from: a, line_to: b, place, width, height, horizontal } = built.part
+  const half = width / 2
+  const turn = turnOf(
+    {
+      x0: Math.min(a.x, b.x) - (horizontal ? 0 : half),
+      x1: Math.max(a.x, b.x) + (horizontal ? 0 : half),
+      y0: Math.min(a.y, b.y) - (horizontal ? half : 0),
+      y1: Math.max(a.y, b.y) + (horizontal ? half : 0),
+      bottom: place.z - height,
+      top: place.z,
+    },
+    design.parts,
+    'trace',
+  )
+  if ('error' in turn) return { ok: false, error: turn.error }
+  const part = built.part
+  if (turn.layer > part.pause_layer) {
+    part.pause_layer = turn.layer
+    const surface = printedTop(turn.layer)
+    // The pipeline lifts 2 mm after the last tamp. Deep in an opening that would still be below
+    // the housing, so a last touch at the surface brings the nozzle out before it travels.
+    if (surface - place.z > 1) part.tamps = [...(part.tamps ?? []), { x: place.x, y: place.y, z: Math.round((surface + 0.6) * 1000) / 1000, type: 0 }]
+  }
+  return { ok: true, part, turn }
+}
+
+/** One via as it is sliced: its record, with the layer it goes in at. */
+export function placedVia(via: Via, design: Design): { ok: true; part: PlugPart; turn: Turn } | { ok: false; error: string } {
+  const part = viaRecord(via)
+  const half = VIA_RADIUS
+  const turn = turnOf({ x0: via.x - half, x1: via.x + half, y0: via.y - half, y1: via.y + half, bottom: viaBottom(via), top: viaTop(via) }, design.parts, 'via')
+  if ('error' in turn) return { ok: false, error: turn.error }
+  part.pause_layer = turn.layer
+  return { ok: true, part, turn }
 }
 
 function inside(point: Vec3, box: [number, number, number, number, number, number], margin: number): boolean {
@@ -471,27 +594,42 @@ export function componentRecord(part: Placement, mesh: string): ComponentPart | 
     tray_offset: 2,
     mesh,
   }
-  const holes = partContacts(part).filter((point) => inside(point, box, 0.5))
-  if (holes.length > 0) record.prinjection = holes
+  const contacts = partContacts(part).filter((point) => inside(point, box, 0.5))
+  // The nozzle pushes filament into a contact from above. It cannot do that where the part is above it.
+  const holes = contacts.filter((point) => !point.side)
+  if (contacts.length > 0 && holes.length === 0) record.type = 'print'
+  if (holes.length > 0) {
+    record.prinjection = holes.map((hole) => {
+      const step = maxZ - hole.z
+      if (isBuiltIn(part.libraryId) || step <= LAYER_MM) return hole
+      // On a lower face the nozzle has to be above the higher part before it moves sideways.
+      return { ...hole, overrides: { prinjection_swipe_z_offset: Math.round((step + 0.4) * 1000) / 1000, prinjection_hover_z_offset: Math.max(5, Math.round((step + 2) * 1000) / 1000) } }
+    })
+  }
   return record
 }
 
 export function compileSpec(design: Design): { ok: true; spec: Spec } | { ok: false; error: string } {
   if (design.bodies.length === 0 && !design.parts.some(isHousing)) return { ok: false, error: 'Make a housing first.' }
-  const contacts = designContacts(design)
   const parts: Spec['parts'] = []
+  const afterParts: Spec['parts'] = []
   for (const trace of design.traces) {
-    const built = traceRecord(trace, contacts, design.traces)
+    const built = placedTrace(trace, design)
     if (!built.ok) return built
-    parts.push(built.part)
+    ;(built.turn.last ? afterParts : parts).push(built.part)
   }
-  for (const via of design.vias) parts.push(viaRecord(via))
+  for (const via of design.vias) {
+    const built = placedVia(via, design)
+    if (!built.ok) return built
+    ;(built.turn.last ? afterParts : parts).push(built.part)
+  }
   for (const placement of design.parts) {
     if (isHousing(placement)) continue
     const record = componentRecord(placement, 'part-0.stl')
     if (!record) return { ok: false, error: `${placement.libraryId} has no area.` }
     parts.push(record)
   }
+  parts.push(...afterParts)
   parts.forEach((part, index) => {
     if (part.type === 'pcb' || part.type === 'print') part.mesh = `part-${index}.stl`
   })
@@ -665,27 +803,31 @@ export function describe(design: Design): string[] {
       )
     })
   })
-  const contacts = designContacts(design)
   design.traces.forEach((trace, index) => {
     lines.push('')
     lines.push(`Trace ${index + 1} (${round2(trace.x0)}, ${round2(trace.y0)}) to (${round2(trace.x1)}, ${round2(trace.y1)})`)
     lines.push(`  drawn at Z ${round2(Math.max(trace.z0, trace.z1))}`)
-    const built = traceRecord(trace, contacts, design.traces)
+    const built = placedTrace(trace, design)
     if (built.ok) {
       const lifted = built.part.place.z > Math.max(trace.z0, trace.z1) + 1e-6
       lines.push(
         `  printed top Z ${round2(built.part.place.z)}, pause layer ${built.part.pause_layer}${lifted ? ', lifted one layer above the contact it ends on' : ''}`,
       )
+      if (built.turn.layer > pauseLayerOf(built.part.place.z)) lines.push('  it waits for the part below it, and the housing stays open above it until then')
+      if (built.turn.note) lines.push(`  ${built.turn.note}`)
     } else {
       lines.push(`  ${built.error}`)
     }
   })
   design.vias.forEach((via, index) => {
-    const plug = viaRecord(via)
+    const built = placedVia(via, design)
+    const plug = built.ok ? built.part : viaRecord(via)
     lines.push(`Via ${index + 1} (${round2(via.x)}, ${round2(via.y)}, ${round2(via.z)})`)
     lines.push(
       `  plug radius ${VIA_RADIUS} mm, height ${VIA_HEIGHT} mm, ${via.up === false ? 'hanging below' : 'standing on'} the point, pause layer ${plug.pause_layer}`,
     )
+    if (!built.ok) lines.push(`  ${built.error}`)
+    else if (built.turn.note) lines.push(`  ${built.turn.note}`)
     if (viaBottom(via) < -1e-6) lines.push('  its bottom is below the bed. Move it up, or flip it so it stands on the point.')
   })
   return lines

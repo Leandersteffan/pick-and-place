@@ -97,6 +97,19 @@ function binaryLengthMatches(bytes: Uint8Array): boolean {
   return HEADER_BYTES + 4 + count * RECORD_BYTES === bytes.length
 }
 
+/**
+ * True when the bytes really are an STL. `readStl` follows the pipeline and
+ * reads whatever it is given, so a text file would come back as random
+ * triangles. A binary STL holds every triangle its count promises. An ASCII
+ * one has at least one facet that can be read.
+ */
+export function looksLikeStl(bytes: Uint8Array): boolean {
+  if (!binaryLengthMatches(bytes) && isAsciiStl(bytes)) return readAsciiStl(bytes).positions.length >= 9
+  if (bytes.length < HEADER_BYTES + 4) return false
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  return HEADER_BYTES + 4 + view.getUint32(HEADER_BYTES, true) * RECORD_BYTES <= bytes.length
+}
+
 /** Reads ASCII or binary STL. A file whose length matches a binary STL is binary, even when the header says solid. */
 export function readStl(bytes: Uint8Array): Mesh {
   if (binaryLengthMatches(bytes)) return readBinaryStl(bytes)

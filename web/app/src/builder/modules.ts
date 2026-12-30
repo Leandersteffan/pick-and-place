@@ -8,7 +8,7 @@
 // the library and its body and subtract meshes are put in the mesh cache, so
 // libraryPart, compileProject, and Slice resolve it exactly like a built-in.
 import { base64ToBytes } from '../backend/client'
-import { readStl, writeBinaryStl } from '../io/stl'
+import { looksLikeStl, readStl, writeBinaryStl } from '../io/stl'
 import type { Vec3 } from '../model/spec'
 import { bodiesBounds, type Body, type Housing } from './design'
 import { registerLibraryPart, unregisterLibraryPart, type Box6, type LibraryPart } from './library'
@@ -26,6 +26,8 @@ export interface Module {
   bodyStlB64: string
   /** The solid Slice cuts out of the housing, base64. Same box as the body. */
   subtractStlB64: string
+  /** True when this saved module is placed as the housing. Absent on a part. */
+  housing?: boolean
 }
 
 const STORAGE_KEY = 'pnp.modules.v1'
@@ -128,13 +130,22 @@ function isModule(value: unknown): value is Module {
     m.box.length === 6 &&
     Array.isArray(m.contacts) &&
     typeof m.bodyStlB64 === 'string' &&
-    typeof m.subtractStlB64 === 'string'
+    typeof m.subtractStlB64 === 'string' &&
+    (m.housing === undefined || typeof m.housing === 'boolean')
   )
 }
 
-/** One module as the JSON file Export writes and Import reads. */
+/** One module as the JSON file Export writes and Import reads. The housing flag is written only when the module is a housing. */
 export function moduleJson(module: Module): string {
-  return JSON.stringify(module, null, 2)
+  const payload: Module = {
+    id: module.id,
+    box: module.box,
+    contacts: module.contacts,
+    bodyStlB64: module.bodyStlB64,
+    subtractStlB64: module.subtractStlB64,
+  }
+  if (module.housing) payload.housing = true
+  return JSON.stringify(payload, null, 2)
 }
 
 /** The module in a JSON file, or a sentence when the file is not one. */
@@ -142,7 +153,15 @@ export function parseModuleJson(text: string): Module | string {
   try {
     const parsed = JSON.parse(text) as unknown
     if (!isModule(parsed) || parsed.id.trim() === '') return 'That file is not a module.'
-    return { ...parsed, id: parsed.id.trim() }
+    const module: Module = {
+      id: parsed.id.trim(),
+      box: parsed.box,
+      contacts: parsed.contacts,
+      bodyStlB64: parsed.bodyStlB64,
+      subtractStlB64: parsed.subtractStlB64,
+    }
+    if (parsed.housing) module.housing = true
+    return module
   } catch {
     return 'That file is not a module.'
   }
@@ -159,11 +178,23 @@ export function loadStoredModules(): Module[] {
   }
 }
 
+let fits = true
+
+/** Said after a save that did not fit into the browser. */
+export const TOO_BIG = 'It is too big for the browser to keep, so it is gone after a reload. Import it again then.'
+
+/** False when the last save did not fit, so the saved list is only in this open page. */
+export function modulesFit(): boolean {
+  return fits
+}
+
 export function persistModules(modules: readonly Module[]): void {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(modules))
+    fits = true
   } catch {
     // A full or unavailable localStorage leaves the in-memory list working.
+    fits = typeof localStorage === 'undefined'
   }
 }
 
@@ -171,9 +202,10 @@ export function persistModules(modules: readonly Module[]): void {
  * An STL becomes a module: its centre over the origin, its bottom on Z=0,
  * no contacts. Slice cuts that mesh out of the housing. Contacts are added later.
  */
-export function moduleFromStl(name: string, bytes: Uint8Array): Module | string {
+export function moduleFromStl(name: string, bytes: Uint8Array, housing = false): Module | string {
   const trimmed = name.trim()
   if (!trimmed) return 'The STL needs a name.'
+  if (!looksLikeStl(bytes)) return 'That file is not an STL mesh, or part of it is missing.'
   let mesh
   try {
     mesh = readStl(bytes)
@@ -181,6 +213,7 @@ export function moduleFromStl(name: string, bytes: Uint8Array): Module | string 
     return 'That file is not an STL mesh.'
   }
   if (mesh.positions.length < 9) return 'That STL has no triangles.'
+  if (!mesh.positions.every(Number.isFinite)) return 'That STL has a corner that is not a number.'
   let minX = Infinity
   let minY = Infinity
   let minZ = Infinity
@@ -207,7 +240,9 @@ export function moduleFromStl(name: string, bytes: Uint8Array): Module | string 
   }
   const stl = bytesToBase64(writeBinaryStl(settled))
   const box: Box6 = [minX - cx, minY - cy, 0, maxX - cx, maxY - cy, maxZ - minZ]
-  return { id: trimmed, box, contacts: [], bodyStlB64: stl, subtractStlB64: stl }
+  const module: Module = { id: trimmed, box, contacts: [], bodyStlB64: stl, subtractStlB64: stl }
+  if (housing) module.housing = true
+  return module
 }
 
 /** Puts a module in the library and its meshes in the cache. */

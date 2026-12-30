@@ -4,13 +4,19 @@ Fields: `housing` (one or more STL files, joined into one housing), `cutters` (r
 Each cutter is scaled by 1.001 about its own bounding-box centre, like the Rhino window.
 Answers { housing_stl_b64, volume_before, volume_after }. 400 bad upload, 422 when a mesh is not
 a closed solid or the housing did not get smaller.
+
+POST /api/open: a part filled up to its top, so its pocket is open from above. Field: `mesh`.
+Answers { opened, mesh_stl_b64 }. `opened` is false, without a mesh, when the part is nowhere wider
+below than above. The pocket cut itself does not change.
 """
 
 import base64
+import math
 import struct
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
+from manifold3d import Manifold, OpType
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 
@@ -21,6 +27,7 @@ router = APIRouter()
 
 MAX_BYTES = 50 * 1024 * 1024
 ENLARGE = 1.001
+LAYER = 0.2
 
 
 class PocketError(Exception):
@@ -103,6 +110,30 @@ def cut(housings, cutters):
     return _binary_stl(body), before, after
 
 
+def opened(name, raw, layer=LAYER):
+    """The part plus the space above its lower rims, as STL bytes, or None when there is no such space.
+
+    Per printed layer it takes the outline of everything of the part that is lower, and lifts it
+    through that layer.
+    """
+    solid = _solid(raw, name)
+    bounds = solid.bounding_box()
+    bottom, top = bounds[2], bounds[5]
+    steps = int(math.ceil((top - bottom) / layer - 1e-6))
+    pieces = [solid]
+    for step in range(1, steps):
+        z = bottom + step * layer
+        lower = solid.trim_by_plane((0.0, 0.0, -1.0), -(z + 1e-4))
+        if lower.is_empty():
+            continue
+        pieces.append(lower.project().extrude(min(layer, top - z) + 1e-4).translate((0.0, 0.0, z - 1e-4)))
+    body = Manifold.batch_boolean(pieces, OpType.Add)
+    body = body.trim_by_plane((0.0, 0.0, -1.0), -top)
+    if body.volume() - solid.volume() < 0.01 * solid.volume():
+        return None
+    return _binary_stl(body)
+
+
 async def _files(form, field):
     out = []
     for upload in form.getlist(field):
@@ -156,3 +187,23 @@ async def union_endpoint(request: Request):
     finally:
         await form.close()
     return {"mesh_stl_b64": base64.b64encode(stl).decode("ascii")}
+
+
+@router.post("/api/open")
+async def open_endpoint(request: Request):
+    try:
+        form = await request.form()
+    except Exception as error:
+        return JSONResponse(status_code=400, content={"detail": "request must be multipart/form-data: {0}".format(error)})
+    try:
+        meshes = await _files(form, "mesh")
+        if len(meshes) != 1:
+            raise PocketError(400, "Upload one mesh.")
+        stl = await run_in_threadpool(opened, *meshes[0])
+    except PocketError as error:
+        return JSONResponse(status_code=error.status, content={"detail": error.message})
+    finally:
+        await form.close()
+    if stl is None:
+        return {"opened": False}
+    return {"opened": True, "mesh_stl_b64": base64.b64encode(stl).decode("ascii")}

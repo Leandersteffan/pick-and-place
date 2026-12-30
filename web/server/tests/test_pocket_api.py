@@ -5,7 +5,7 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from pnp_server.app import app
-from pnp_server.pocket_api import cut, union
+from pnp_server.pocket_api import cut, opened, union
 
 MESHES = Path(__file__).resolve().parents[2] / "app" / "src" / "builder" / "meshes"
 
@@ -97,6 +97,28 @@ def test_endpoint_refuses_a_cut_that_misses():
     assert "not reduced" in res.json()["detail"]
 
 
+def test_imported_housing_loses_volume_when_a_part_and_a_trace_are_cut_out():
+    housing = box_stl(0, 0, 0, 20, 12, 3)
+    part = moved_stl(box_stl(-2, -2, 0, 2, 2, 1.5), 10, 6)
+    groove = box_stl(2, 4.6, 2.8, 18, 7.4, 3.0)
+    _stl, before, after = cut([("housing.stl", housing)], [("part.stl", part), ("trace.stl", groove)])
+    assert abs(before - 720) < 0.01
+    assert after < before
+
+
+def test_imported_housing_refuses_a_cut_that_misses():
+    client = TestClient(app)
+    res = client.post(
+        "/api/pocket",
+        files=[
+            ("housing", ("housing.stl", box_stl(0, 0, 0, 20, 12, 3))),
+            ("cutters", ("far.stl", box_stl(100, 100, 0, 104, 104, 1.5))),
+        ],
+    )
+    assert res.status_code == 422
+    assert "not reduced" in res.json()["detail"]
+
+
 def test_endpoint_returns_the_cut_housing():
     client = TestClient(app)
     res = client.post(
@@ -110,3 +132,28 @@ def test_endpoint_returns_the_cut_housing():
     body = res.json()
     assert body["volume_after"] < body["volume_before"]
     assert len(base64.b64decode(body["housing_stl_b64"])) > 84
+
+
+def test_a_part_wider_below_than_above_is_opened_up_to_its_top():
+    hat = union([("rim.stl", box_stl(-4, -2, 0, 4, 2, 1.2)), ("middle.stl", box_stl(-1.5, -2, 1, 1.5, 2, 3))])
+    tris = read_tris(opened("hat.stl", hat))
+    assert abs(mesh_volume(tris) - 8 * 4 * 3) < 0.05
+    low, high = mesh_bounds(tris)
+    assert max(abs(a - b) for a, b in zip(low + high, [-4, -2, 0, 4, 2, 3])) < 0.001
+
+
+def test_a_part_that_needs_no_opening_is_left_alone():
+    mushroom = union([("stem.stl", box_stl(-1.5, -2, 0, 1.5, 2, 1.2)), ("head.stl", box_stl(-4, -2, 1, 4, 2, 3))])
+    assert opened("mushroom.stl", mushroom) is None
+    assert opened("box.stl", box_stl(0, 0, 0, 4, 4, 2)) is None
+
+
+def test_open_endpoint_answers_and_names_a_bad_file():
+    client = TestClient(app)
+    plain = client.post("/api/open", files={"mesh": ("box.stl", box_stl(0, 0, 0, 4, 4, 2))})
+    assert plain.status_code == 200 and plain.json() == {"opened": False}
+    hat = union([("rim.stl", box_stl(-4, -2, 0, 4, 2, 1.2)), ("middle.stl", box_stl(-1.5, -2, 1, 1.5, 2, 3))])
+    answer = client.post("/api/open", files={"mesh": ("hat.stl", hat)}).json()
+    assert answer["opened"] and read_tris(base64.b64decode(answer["mesh_stl_b64"]))
+    assert client.post("/api/open", files={"mesh": ("bad.stl", b"no mesh")}).status_code in (400, 422)
+    assert client.post("/api/open", data={"x": "1"}).status_code == 400

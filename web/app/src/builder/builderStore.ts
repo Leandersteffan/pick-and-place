@@ -20,18 +20,22 @@ import {
   setBodyCorner,
   setBodyRadius,
   setBodySize,
+  skipBodyIds,
   STOCK_HOUSING,
+  placedTrace,
+  PRINTERS,
   traceRecord,
   viaBottom,
   type Body,
   type Design,
-  type Group,
   type Placement,
   type TraceEnds,
   type Via,
 } from './design'
+import { highestId, isEmpty, isRaw, keepStore, keptShot, readKept, shotIds, type Shot } from './keptDrawing'
 import { libraryPart } from './library'
-import { moduleStore } from './moduleStore'
+import { contactHint, moduleStore } from './moduleStore'
+import { contactSide } from './partSurface'
 
 export type Tool = 'select' | 'housing' | 'trace' | 'via'
 export type ItemKind = 'body' | 'part' | 'trace' | 'via' | 'trace-end'
@@ -59,13 +63,7 @@ export interface TrayPreview {
   clearance: number
 }
 
-interface Snapshot {
-  bodies: Body[]
-  groups: Group[]
-  parts: Placement[]
-  traces: TraceEnds[]
-  vias: Via[]
-}
+type Snapshot = Shot
 
 const HISTORY = 60
 const EPS = 1e-9
@@ -127,7 +125,7 @@ export interface BuilderState extends Design {
   setPrinter(printer: string): void
   setSnapGrab(grab: SnapGrab | null): void
   setContactFor(partId: string | null): void
-  addContactAt(partId: string, x: number, y: number): void
+  addContactAt(partId: string, x: number, y: number, z: number): void
   flipVia(id: string): void
   setGridSpacing(value: number): void
   setGridHeight(value: number): void
@@ -141,7 +139,8 @@ export interface BuilderState extends Design {
   selectMany(picks: Picked[], additive: boolean): void
   setTray(tray: TrayPreview | null, message: string): void
   clickTrace(x: number, y: number, z: number): void
-  addVia(x: number, y: number, z: number): void
+  /** `up` false hangs it below the point. `on` names what it stands on. */
+  addVia(x: number, y: number, z: number, up?: boolean, on?: string): void
   moveSelection(dx: number, dy: number, dz: number): void
   editBodyCorner(id: string, axis: 'x' | 'y' | 'z', value: number): void
   editBodySize(id: string, axis: 'x' | 'y' | 'z', value: number): void
@@ -190,8 +189,46 @@ function selectedBodyIds(picks: Picked[]): string[] {
   return picks.filter((pick) => pick.kind === 'body').map((pick) => pick.id)
 }
 
+/** A pulled end stops this far from the other end, so the trace never gets too short to print. */
+const SHORTEST_TRACE = 1
+
+/** The one end of this trace that is selected, when the trace itself and its other end are not. */
+function singleEnd(trace: TraceEnds, picks: Picked[]): 0 | 1 | null {
+  if (picks.some((pick) => pick.kind === 'trace' && pick.id === trace.id)) return null
+  const ends = picks.filter((pick) => pick.kind === 'trace-end' && pick.id === trace.id).map((pick) => (pick.end === 1 ? 1 : 0))
+  return ends.length === 1 ? ends[0] : null
+}
+
+function alongX(trace: TraceEnds): boolean {
+  return Math.abs(trace.x1 - trace.x0) >= Math.abs(trace.y1 - trace.y0)
+}
+
+/**
+ * Pulls one end along the line of its trace, so the trace gets longer or
+ * shorter and stays straight. It also keeps its printed height: a trace that
+ * ends on a contact is printed above that contact, and pulling the end past the
+ * contact must not drop it into the part.
+ */
+function pulledTrace(trace: TraceEnds, end: 0 | 1, dx: number, dy: number, design: Snapshot): TraceEnds {
+  const flat = alongX(trace)
+  const by = flat ? dx : dy
+  if (by === 0) return trace
+  const from = flat ? [trace.x0, trace.x1] : [trace.y0, trace.y1]
+  const fixed = from[1 - end]
+  const side = from[end] >= fixed ? 1 : -1
+  const at = fixed + side * Math.max(SHORTEST_TRACE, (from[end] + by - fixed) * side)
+  const built = traceRecord(trace, designContacts(design), design.traces)
+  const z = built.ok ? built.part.place.z : Math.max(trace.z0, trace.z1)
+  return { ...trace, z0: z, z1: z, [`${flat ? 'x' : 'y'}${end}`]: at }
+}
+
 /** Moves a whole trace, or only the ends that are selected. */
-function movedTrace(trace: TraceEnds, picks: Picked[], dx: number, dy: number, dz: number): TraceEnds {
+function movedTrace(trace: TraceEnds, picks: Picked[], dx: number, dy: number, dz: number, design: Snapshot): TraceEnds {
+  const end = singleEnd(trace, picks)
+  if (end !== null) {
+    const pulled = pulledTrace(trace, end, dx, dy, design)
+    return end === 1 ? { ...pulled, z1: pulled.z1 + dz } : { ...pulled, z0: pulled.z0 + dz }
+  }
   if (picks.some((pick) => pick.kind === 'trace' && pick.id === trace.id)) {
     return { ...trace, x0: trace.x0 + dx, y0: trace.y0 + dy, z0: trace.z0 + dz, x1: trace.x1 + dx, y1: trace.y1 + dy, z1: trace.z1 + dz }
   }
@@ -254,22 +291,30 @@ export const builderStore = createStore<BuilderState>()((set, get) => ({
     })
   },
 
-  addContactAt(partId, x, y) {
+  addContactAt(partId, x, y, z) {
     const part = get().parts.find((item) => item.id === partId)
     const lib = part ? libraryPart(part.libraryId) : undefined
     if (!part || !lib) {
       set({ contactFor: null, message: 'Select a saved part or an imported STL first.' })
       return
     }
-    const [x0, y0, , x1, y1, z1] = lib.box
+    const [x0, y0, z0, x1, y1, z1] = lib.box
     const lx = x - part.x
     const ly = y - part.y
-    if (lx < Math.min(x0, x1) - 0.5 || lx > Math.max(x0, x1) + 0.5 || ly < Math.min(y0, y1) - 0.5 || ly > Math.max(y0, y1) + 0.5) {
-      set({ message: 'Click the top of the part.' })
+    const lz = z - part.z
+    if (
+      lx < Math.min(x0, x1) - 0.5 ||
+      lx > Math.max(x0, x1) + 0.5 ||
+      ly < Math.min(y0, y1) - 0.5 ||
+      ly > Math.max(y0, y1) + 0.5 ||
+      lz < Math.min(z0, z1) - 0.5 ||
+      lz > Math.max(z0, z1) + 0.5
+    ) {
+      set({ message: 'Click a face of the part.' })
       return
     }
-    const sentence = moduleStore.getState().addContact(part.libraryId, lx, ly, z1)
-    set({ contactFor: null, message: sentence })
+    const sentence = moduleStore.getState().addContact(part.libraryId, lx, ly, lz)
+    set({ contactFor: null, message: part.housing ? sentence : `${sentence} ${contactHint(contactSide(part.libraryId, { x: lx, y: ly, z: lz }), lz, Math.max(z0, z1))}`.trim() })
   },
 
   setGridSpacing(value) {
@@ -324,17 +369,23 @@ export const builderStore = createStore<BuilderState>()((set, get) => ({
     const lib = libraryPart(id)
     if (!lib) return
     const center = placementCenter(get())
-    const part: Placement = { id: nid(), libraryId: id, x: center.x, y: center.y, z: 0 }
+    const housing = moduleStore.getState().saved.find((module) => module.id === id)?.housing === true
+    const part: Placement = housing
+      ? { id: nid(), libraryId: id, x: center.x, y: center.y, z: 0, housing: true }
+      : { id: nid(), libraryId: id, x: center.x, y: center.y, z: 0 }
     const where = get().bodies.length > 0 || get().parts.some((item) => item.housing) ? 'centered on the housing' : 'at the origin, because there is no housing yet'
     const contacts =
       lib.contacts.length === 0
         ? 'It has no contacts yet. Select it and press Add contact.'
         : `${lib.contacts.length} contact points snap while a trace is drawn.`
+    const role = housing
+      ? `${id} is the housing. Slice prints this mesh and cuts traces and other parts out of it.`
+      : `${id} added.`
     record(
       get,
       set,
       { ...shot(get()), parts: [...get().parts, part] },
-      `${id} added. Its bottom is at Z=0, ${where}. ${contacts}`,
+      `${role} Its bottom is at Z=0, ${where}. ${contacts}`,
       { selection: [{ kind: 'part', id: part.id }], draft: null, tool: 'select' },
     )
   },
@@ -390,7 +441,7 @@ export const builderStore = createStore<BuilderState>()((set, get) => ({
     set({
       bodies: moveBodies(base.bodies, chosen, moveX, moveY, 0),
       parts: base.parts.map((part) => (has('part', part.id) ? { ...part, x: part.x + moveX, y: part.y + moveY } : part)),
-      traces: base.traces.map((trace) => movedTrace(trace, sel, moveX, moveY, 0)),
+      traces: base.traces.map((trace) => movedTrace(trace, sel, moveX, moveY, 0, base)),
       vias: base.vias.map((via) => (has('via', via.id) ? { ...via, x: via.x + moveX, y: via.y + moveY } : via)),
     })
   },
@@ -417,21 +468,29 @@ export const builderStore = createStore<BuilderState>()((set, get) => ({
       set({ message: `${built.error} Click the other end again, or press Escape.` })
       return
     }
+    const placed = placedTrace(trace, { ...get(), traces: [...get().traces, trace] })
+    if (!placed.ok) {
+      set({ draft: null, message: placed.error })
+      return
+    }
+    const waits = placed.part.pause_layer > built.part.pause_layer ? ' It goes in after the part, through an opening above it.' : ''
+    const note = placed.turn.note ? ` ${placed.turn.note}` : ''
     const lifted = built.part.place.z > Math.max(trace.z0, trace.z1) + 1e-6
     const low = built.part.place.z < LAYER_MM - EPS ? ' Its top is below the first layer. Select it and press Page Up.' : ''
     record(
       get,
       set,
       { ...shot(get()), traces: [...get().traces, trace] },
-      `Trace added. Printed top Z ${mm(built.part.place.z)} mm, pause layer ${built.part.pause_layer}.${lifted ? ' It ends on a contact, so it is printed one layer above it.' : ''}${low} Click the next trace, or press Escape.`,
+      `Trace added. Printed top Z ${mm(built.part.place.z)} mm, pause layer ${placed.part.pause_layer}.${lifted ? ' It ends on a contact, so it is printed one layer above it.' : ''}${waits}${note}${low} Click the next trace, or press Escape.`,
       { draft: null, selection: [{ kind: 'trace', id: trace.id }] },
     )
   },
 
-  addVia(x, y, z) {
-    const via: Via = { id: nid(), x, y, z, up: true }
-    const low = via.z < 0 ? ' That point is below the bed.' : ''
-    record(get, set, { ...shot(get()), vias: [...get().vias, via] }, `Via added. It stands on this point, 0.95 mm radius and 2.8 mm tall. Select it and press Flip to hang it below. Slice puts it on the tray.${low}`, {
+  addVia(x, y, z, up = true, on = 'this point') {
+    const via: Via = { id: nid(), x, y, z, up }
+    const low = viaBottom(via) < -EPS ? ' Its bottom is below the bed.' : ''
+    const how = up ? `It stands on ${on}, 0.95 mm radius and 2.8 mm tall. Select it and press Flip to hang it below.` : `It hangs below ${on}, because that contact faces down. It is 0.95 mm in radius and 2.8 mm tall.`
+    record(get, set, { ...shot(get()), vias: [...get().vias, via] }, `Via added. ${how} Slice puts it on the tray.${low}`, {
       selection: [{ kind: 'via', id: via.id }],
     })
   },
@@ -464,12 +523,18 @@ export const builderStore = createStore<BuilderState>()((set, get) => ({
       return
     }
     if (dx === 0 && dy === 0 && dz === 0) return
+    const sideways = picks.length === 1 && dz === 0 ? get().traces.find((trace) => singleEnd(trace, picks) !== null) : undefined
+    if (sideways && (alongX(sideways) ? dx : dy) === 0) {
+      set({ message: `This trace runs along ${alongX(sideways) ? 'X' : 'Y'}, so its end moves along ${alongX(sideways) ? 'X, with dx' : 'Y, with dy'}. To move the whole trace, click the trace itself.` })
+      return
+    }
     const has = (kind: ItemKind, id: string) => picks.some((pick) => pick.kind === kind && pick.id === id)
     const chosen = groupMates(selectedBodyIds(picks), get().groups)
     const next = shot(get())
     next.bodies = moveBodies(next.bodies, chosen, dx, dy, dz)
     next.parts = next.parts.map((part) => (has('part', part.id) ? { ...part, x: part.x + dx, y: part.y + dy, z: part.z + dz } : part))
-    next.traces = next.traces.map((trace) => movedTrace(trace, picks, dx, dy, dz))
+    const before = shot(get())
+    next.traces = next.traces.map((trace) => movedTrace(trace, picks, dx, dy, dz, before))
     next.vias = next.vias.map((via) => (has('via', via.id) ? { ...via, x: via.x + dx, y: via.y + dy, z: via.z + dz } : via))
     const below =
       dz < 0 &&
@@ -551,7 +616,8 @@ export const builderStore = createStore<BuilderState>()((set, get) => ({
     }
     const current = get().selection
     if (!additive) {
-      set({ selection: [pick] })
+      if (pick.kind === 'trace-end') set({ selection: [pick], message: 'Trace end. Drag it along the trace to make the trace longer or shorter. The other end stays.' })
+      else set({ selection: [pick] })
       return
     }
     const exists = current.some((item) => samePick(item, pick))
@@ -650,3 +716,53 @@ export const builderStore = createStore<BuilderState>()((set, get) => ({
     })
   },
 }))
+
+const KEPT = 'pnp.drawing.v1'
+
+/** What is written for the next load of the page. Without the undo steps it still holds the drawing. */
+export function keptDrawing(state: BuilderState, steps: boolean): unknown {
+  const { printer, gridOn, gridSpacing, gridHeight, tray } = state
+  return {
+    ...shot(state),
+    printer,
+    gridOn,
+    gridSpacing,
+    gridHeight,
+    tray: tray && { positions: Array.from(tray.positions), clearance: tray.clearance },
+    past: steps ? state.past : [],
+    future: steps ? state.future : [],
+  }
+}
+
+/** The state for a drawing written by keptDrawing, or null when there is none. */
+export function drawingFromKept(raw: unknown): Partial<BuilderState> | null {
+  if (!isRaw(raw)) return null
+  const lost = new Set<string>()
+  const design = keptShot(raw, lost)
+  const steps = (value: unknown) => (Array.isArray(value) ? value.slice(-HISTORY).map((item) => keptShot(item)) : [])
+  const past = steps(raw.past)
+  const future = steps(raw.future)
+  const highest = highestId([design, ...past, ...future].flatMap(shotIds))
+  seq = Math.max(seq, highest)
+  skipBodyIds(highest)
+  const next: Partial<BuilderState> = { ...design, past, future }
+  if (PRINTERS.some((item) => item.id === raw.printer)) next.printer = raw.printer as string
+  if (typeof raw.gridSpacing === 'number' && raw.gridSpacing > 0) next.gridSpacing = raw.gridSpacing
+  if (typeof raw.gridHeight === 'number') next.gridHeight = raw.gridHeight
+  next.gridOn = raw.gridOn === true
+  const tray = raw.tray
+  if (isRaw(tray) && Array.isArray(tray.positions) && tray.positions.every(Number.isFinite) && typeof tray.clearance === 'number') {
+    next.tray = { positions: Float32Array.from(tray.positions as number[]), clearance: tray.clearance }
+  }
+  const gone = lost.size === 0 ? '' : ` ${[...lost].join(', ')} is missing, because it is not in the Parts menu any more. Import it again.`
+  if (!isEmpty(design) || gone) next.message = `Your last drawing is back. Clear starts a new one.${gone}`
+  return next
+}
+
+// Read as soon as the page loads, after the saved modules are in the library.
+const kept = drawingFromKept(readKept(KEPT))
+if (kept) builderStore.setState(kept)
+keepStore(builderStore, KEPT, ['bodies', 'groups', 'parts', 'traces', 'vias', 'printer', 'gridOn', 'gridSpacing', 'gridHeight', 'tray', 'past', 'future'], (state) => [
+  keptDrawing(state, true),
+  keptDrawing(state, false),
+])

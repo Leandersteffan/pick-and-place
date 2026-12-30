@@ -3,9 +3,11 @@
 check(spec, gcode, tray_bounds, housing_bounds) lists what is wrong:
   - one bare PAUSE, the tray printed before it and the housing after it, every extrusion on the bed;
   - the tray and the housing at least 10 mm apart, measured on their meshes where they were printed;
-  - every part placed once, in spec order, at its pause layer, with its top inside the layer just printed;
+  - every part placed once, in spec order, at its pause layer, with its top inside the layer just printed,
+    or deeper when it is a trace or via that waits for the part below it;
   - pick, place, tamps and prinjection at the spec point moved by one tray shift or one housing shift,
     which also has to match where the plastic of the tray and the housing went;
+  - a trace that lies on a contact of a part is placed after that part;
   - the Z offsets and the cool temperature from pipeline.settings.
 
 compare(a, b) lists the differences between two printer files of the same design: placements, layers,
@@ -247,6 +249,41 @@ def _xy(point):
     return (float(point["x"]), float(point["y"]))
 
 
+def _waits_for_a_part(part, index, parts):
+    """True for a trace or via that goes in deeper than the printed height because a part below it goes in at that layer."""
+    if part.get("type") not in ("trace_cloth", "trace_braid", "plug"):
+        return False
+    a, b = part.get("line_from") or part["place"], part.get("line_to") or part["place"]
+    half = float(part.get("width") or 2 * float(part.get("radius", 0.0))) / 2
+    box = (min(a["x"], b["x"]) - half, min(a["y"], b["y"]) - half, max(a["x"], b["x"]) + half, max(a["y"], b["y"]) + half)
+    for other in parts:
+        if other.get("type") not in ("pcb", "print") or other.get("pause_layer") != part.get("pause_layer"):
+            continue
+        low, size = other["bbox_min"], other["size"]
+        if low["x"] < box[2] and low["x"] + size["x"] > box[0] and low["y"] < box[3] and low["y"] + size["y"] > box[1] and low["z"] < float(part["place"]["z"]):
+            return True
+    return False
+
+
+def _traces_on(part, parts):
+    """Indexes of the traces that touch a contact of this part: a type 3 tamp over one of its holes."""
+    out = []
+    for index, other in enumerate(parts):
+        if other.get("type") not in ("trace_cloth", "trace_braid"):
+            continue
+        height = float(other.get("height", 0.2))
+        for tamp in other.get("tamps") or []:
+            if int(tamp.get("type", 0)) == 3 and any(
+                abs(float(tamp["x"]) - float(hole["x"])) <= TOL
+                and abs(float(tamp["y"]) - float(hole["y"])) <= TOL
+                and -TOL <= float(tamp["z"]) - float(hole["z"]) <= height + 2 * TOL
+                for hole in part.get("prinjection") or []
+            ):
+                out.append(index)
+                break
+    return out
+
+
 def check(spec, gcode, tray_bounds, housing_bounds, gap=GAP_MM):
     """Everything that is wrong with this printer file, as sentences. Empty means it passed."""
     parsed = parse(gcode)
@@ -284,7 +321,8 @@ def check(spec, gcode, tray_bounds, housing_bounds, gap=GAP_MM):
         if layer is not None and placed.layer != int(layer):
             errors.append("{0} goes in at layer {1}, the spec says {2}.".format(label, placed.layer, layer))
         top = float(part["place"]["z"])
-        if layer is not None and not (placed.printed_z - 0.2 - TOL <= top <= placed.printed_z + 0.05):
+        waited = layer is not None and top < placed.printed_z and _waits_for_a_part(part, index, parts)
+        if layer is not None and not waited and not (placed.printed_z - 0.2 - TOL <= top <= placed.printed_z + 0.05 + TOL):
             errors.append("{0} has its top at Z {1:.3f}, but the housing is printed to Z {2:.3f} when it goes in.".format(label, top, placed.printed_z))
         if placed.pick is None or placed.place is None:
             errors.append("{0} has no pick or no place move.".format(label))
@@ -325,6 +363,13 @@ def check(spec, gcode, tray_bounds, housing_bounds, gap=GAP_MM):
                 want = float(spec_hole["z"]) + inject
                 if done[2] is None or abs(done[2] - want) > TOL:
                     errors.append("{0} hole {1} injects at Z {2}, it should be {3:.4f}.".format(label, n + 1, done[2], want))
+
+    for index, part in enumerate(parts):
+        if part.get("type") != "pcb":
+            continue
+        for other in _traces_on(part, parts):
+            if index + 1 in numbers and other + 1 in numbers and numbers.index(other + 1) < numbers.index(index + 1):
+                errors.append("part {0} is a trace on a contact of part {1}, but it is placed before that part.".format(other + 1, index + 1))
 
     tray_shift, bad = _shift_from(tray_pairs)
     for item in bad:

@@ -1,13 +1,13 @@
 // Make module. Draw bodies, place their contacts, save it under a name. Draw
 // body adds another box. A saved module becomes a library part: the builder
 // places it and Slice treats it like a built-in. Back returns to the builder.
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState, type ChangeEvent } from 'react'
 import { useStore } from 'zustand'
 import { modeStore } from '../store/modeStore'
 import { bodySize, maxRadius, type Body } from './design'
-import { moduleStore, nameTaken, type ModuleTool } from './moduleStore'
+import { IMPORTED, moduleStore, nameTaken, type Imported, type ModuleTool } from './moduleStore'
 import ModuleScene from './ModuleScene'
-import { moduleJson, moduleKind, type Module } from './modules'
+import { moduleFromStl, moduleJson, moduleKind, type Module } from './modules'
 
 function num(text: string): number {
   return text.trim() === '' ? 0 : Number(text.replace(',', '.'))
@@ -73,32 +73,57 @@ function BodyFields({ body, index }: { body: Body; index: number }) {
   )
 }
 
-function SelectionPanel() {
-  const bodies = useStore(moduleStore, (s) => s.bodies)
-  const selection = useStore(moduleStore, (s) => s.selection)
+/** Moves the selection by typed millimetres. */
+function MoveForm() {
   const [dx, setDx] = useState('0')
   const [dy, setDy] = useState('0')
   const [dz, setDz] = useState('0')
+  return (
+    <form
+      className="builder-row"
+      onSubmit={(event) => {
+        event.preventDefault()
+        moduleStore.getState().moveSelection(num(dx), num(dy), num(dz))
+      }}
+    >
+      <label>dx <input type="text" inputMode="decimal" value={dx} onChange={(e) => setDx(e.target.value)} /></label>
+      <label>dy <input type="text" inputMode="decimal" value={dy} onChange={(e) => setDy(e.target.value)} /></label>
+      <label>dz <input type="text" inputMode="decimal" value={dz} onChange={(e) => setDz(e.target.value)} /></label>
+      <button type="submit">Move</button>
+    </form>
+  )
+}
+
+function ImportedPanel({ imported }: { imported: Imported }) {
+  const [x0, y0, z0, x1, y1, z1] = imported.box
+  return (
+    <div className="builder-move">
+      <p className="builder-note">
+        Imported {imported.housing ? 'housing' : 'part'}, {round2(x1 - x0)} x {round2(y1 - y0)} x {round2(z1 - z0)} mm. Its middle is at ({round2(imported.x)}, {round2(imported.y)}), its bottom at Z {round2(imported.z)}.
+      </p>
+      <MoveForm />
+      <div className="builder-row">
+        <button type="button" onClick={() => moduleStore.getState().removeSelected()}>Remove</button>
+      </div>
+      <p className="builder-note">Moving it only helps you place contacts. Where it goes in the housing is set in the builder.</p>
+    </div>
+  )
+}
+
+function SelectionPanel() {
+  const bodies = useStore(moduleStore, (s) => s.bodies)
+  const selection = useStore(moduleStore, (s) => s.selection)
+  const imported = useStore(moduleStore, (s) => s.imported)
+  if (imported && selection.includes(IMPORTED)) return <ImportedPanel imported={imported} />
+  if (imported) return <p className="builder-note">Nothing selected. Press Select, then click the imported shape or drag it.</p>
   if (selection.length === 0) return <p className="builder-note">No body selected. Click a body to edit it. Shift-click adds more.</p>
   const picked = selection.map((id) => bodies.find((body) => body.id === id)).filter((body): body is Body => body !== undefined)
-  const move = () => moduleStore.getState().moveSelection(num(dx), num(dy), num(dz))
   return (
     <div className="builder-move">
       {picked.map((body) => (
         <BodyFields key={body.id} body={body} index={bodies.indexOf(body)} />
       ))}
-      <form
-        className="builder-row"
-        onSubmit={(event) => {
-          event.preventDefault()
-          move()
-        }}
-      >
-        <label>dx <input type="text" inputMode="decimal" value={dx} onChange={(e) => setDx(e.target.value)} /></label>
-        <label>dy <input type="text" inputMode="decimal" value={dy} onChange={(e) => setDy(e.target.value)} /></label>
-        <label>dz <input type="text" inputMode="decimal" value={dz} onChange={(e) => setDz(e.target.value)} /></label>
-        <button type="submit">Move</button>
-      </form>
+      <MoveForm />
       <div className="builder-row">
         <button type="button" disabled={selection.length < 2} onClick={() => moduleStore.getState().group()}>Group bodies</button>
         <button type="button" onClick={() => moduleStore.getState().ungroup()}>Ungroup</button>
@@ -133,8 +158,11 @@ export default function ModuleBuilder() {
   const bodies = useStore(moduleStore, (s) => s.bodies)
   const contacts = useStore(moduleStore, (s) => s.contacts)
   const saved = useStore(moduleStore, (s) => s.saved)
+  const imported = useStore(moduleStore, (s) => s.imported)
   const past = useStore(moduleStore, (s) => s.past.length)
   const future = useStore(moduleStore, (s) => s.future.length)
+  const stlFile = useRef<HTMLInputElement>(null)
+  const [pendingStl, setPendingStl] = useState<{ name: string; bytes: Uint8Array } | null>(null)
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -202,6 +230,53 @@ export default function ModuleBuilder() {
             }}
           />
         </label>
+        {pendingStl ? (
+          <>
+            <span className="builder-note">Import {pendingStl.name} as</span>
+            <button
+              type="button"
+              onClick={() => {
+                moduleStore.getState().openImportedStl(pendingStl.name, pendingStl.bytes, false)
+                setPendingStl(null)
+              }}
+            >
+              Part
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                moduleStore.getState().openImportedStl(pendingStl.name, pendingStl.bytes, true)
+                setPendingStl(null)
+              }}
+            >
+              Housing
+            </button>
+            <button type="button" onClick={() => setPendingStl(null)}>Cancel</button>
+          </>
+        ) : (
+          <button type="button" onClick={() => stlFile.current?.click()}>Import STL</button>
+        )}
+        <input
+          ref={stlFile}
+          type="file"
+          accept=".stl,model/stl"
+          hidden
+          onChange={(event: ChangeEvent<HTMLInputElement>) => {
+            const picked = event.target.files?.[0]
+            event.target.value = ''
+            if (!picked) return
+            void picked.arrayBuffer().then((buffer) => {
+              const bytes = new Uint8Array(buffer)
+              const parsed = moduleFromStl(picked.name.replace(/\.stl$/i, '').trim() || 'Import', bytes)
+              if (typeof parsed === 'string') {
+                moduleStore.setState({ message: parsed })
+                return
+              }
+              setPendingStl({ name: picked.name, bytes })
+              moduleStore.setState({ message: `Import ${picked.name} as a part or as a housing.` })
+            }).catch(() => moduleStore.setState({ message: 'That STL could not be read.' }))
+          }}
+        />
         <span className="toolbar-fill" />
         <button type="button" onClick={() => modeStore.getState().showBuilder()}>Back to builder</button>
       </header>
@@ -216,8 +291,11 @@ export default function ModuleBuilder() {
         <SelectionPanel />
         <h2>This module</h2>
         <pre className="builder-readout">
-          {bodies.length === 0
-            ? 'No body yet. Draw body: click two base corners, then type the height.'
+          {imported
+            ? `${imported.housing ? 'Housing' : 'Part'} mesh, ${contacts.length} contacts` +
+              contacts.map((c, i) => `\n  contact ${i + 1} (${round2(c.x)}, ${round2(c.y)}, ${round2(c.z)})`).join('')
+            : bodies.length === 0
+            ? 'No body yet. Draw body: click two base corners, then type the height. Or Import STL.'
             : `${bodies.length} ${bodies.length === 1 ? 'body' : 'bodies'}, ${contacts.length} contacts, so it is a ${moduleKind(contacts)}` +
               bodies
                 .map(
@@ -233,9 +311,9 @@ export default function ModuleBuilder() {
           1. Draw body: two corners, then a height. Draw it again for another box.
           2. Click the top of a body to place a contact. A trace prints 0.2 mm above that face.
           3. Save under a name. The name is only the label in Parts. Slice cuts that part out of the housing. It does not join the housing plastic.
-          4. Import on the builder reads an STL from your computer and does the same. Export here writes the JSON this page can import again.
+          4. Import STL opens a mesh here. Choose Part or Housing, click contacts on its faces, then Save. A saved housing is placed again as the housing. Export writes the JSON this page can import again, and that JSON carries the housing flag only when the module is a housing.
           A part with contacts is like the sequin. A part with none is placed and cut out, and traces snap to it after you add a contact.
-          Select moves a body, groups bodies, or rounds its corners. The arrows undo and redo.
+          Select moves a body, groups bodies, or rounds its corners, and a drag on empty space is a selection window. With Select on, an imported shape can be dragged, and its contacts move with it. The arrows undo and redo.
         </p>
         <h2>Saved modules</h2>
         {saved.length === 0 ? (
@@ -244,7 +322,7 @@ export default function ModuleBuilder() {
           <div className="builder-move">
             {saved.map((module) => (
               <div key={module.id} className="builder-row">
-                <span style={{ flex: 1 }}>{module.id}, {moduleKind(module.contacts)}, {module.contacts.length} contacts</span>
+                <span style={{ flex: 1 }}>{module.id}, {module.housing ? 'housing' : moduleKind(module.contacts)}, {module.contacts.length} contacts</span>
                 <button type="button" onClick={() => downloadModule(module)}>Export</button>
                 <button type="button" onClick={() => moduleStore.getState().remove(module.id)}>Delete</button>
               </div>

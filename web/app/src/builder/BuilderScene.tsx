@@ -17,9 +17,13 @@ import { traceBox } from '../model/sceneModel'
 import type { Vec3 } from '../model/spec'
 import { readStl } from '../io/stl'
 import Bed from '../scene/Bed'
+import { TRACE_WIDTH } from '../editor/commands'
 import BuilderGrid from './BuilderGrid'
 import { builderStore, type Picked } from './builderStore'
+import { housingHit, housingTopAt, partHit } from './housingSurface'
 import { loadLibraryMesh } from './libraryMeshes'
+import { moduleStore } from './moduleStore'
+import { Backdrop, DRAG_PX, isDrag, MarqueeBox, windowPicks, type Marquee } from './selectWindow'
 import { bodyStl } from './slice'
 import {
   SNAP_MM,
@@ -30,6 +34,7 @@ import {
   designContacts,
   gridDots,
   nearestContact,
+  nearestTracePoint,
   orthoPoint,
   partBox,
   partContacts,
@@ -44,17 +49,12 @@ import {
 } from './design'
 
 const SNAP_PX = 16
-const DRAG_PX = 5
 const PICKABLE = { pickable: true }
+const TRACE_END = { pickable: true, end: true }
+/** A housing surrounds other items, so it leaves a click to whatever sits inside it. */
+const SHELL = { pickable: true, shell: true }
 const NO_BUTTON = -1 as THREE.MOUSE
 const SELECTED = '#ffd21f'
-
-export interface Marquee {
-  x0: number
-  y0: number
-  x1: number
-  y1: number
-}
 
 function screenSnap(pointer: THREE.Vector2, camera: THREE.Camera, width: number, height: number, points: readonly Vec3[]): Vec3 | null {
   let best: Vec3 | null = null
@@ -92,7 +92,7 @@ export function itemBoxes(design: Design): { pick: Picked; min: Vec3; max: Vec3 
     out.push({ pick: { kind: 'part', id: part.id }, min: { x: x0, y: y0, z: z0 }, max: { x: x1, y: y1, z: z1 } })
   }
   for (const trace of design.traces) {
-    const built = traceRecord(trace, contacts, design.traces)
+    const built = traceRecord(trace, contacts, design.traces, design.parts)
     if (!built.ok) continue
     const { line_from: a, line_to: b, width, height } = built.part
     const half = width / 2
@@ -113,40 +113,6 @@ export function itemBoxes(design: Design): { pick: Picked; min: Vec3; max: Vec3 
   return out
 }
 
-/** Picks inside the window. Left to right needs the whole item inside; right to left needs any overlap. */
-function windowPicks(rect: Marquee, camera: THREE.Camera, width: number, height: number, design: Design): Picked[] {
-  const crossing = rect.x1 < rect.x0
-  const left = Math.min(rect.x0, rect.x1)
-  const right = Math.max(rect.x0, rect.x1)
-  const top = Math.min(rect.y0, rect.y1)
-  const bottom = Math.max(rect.y0, rect.y1)
-  const v = new THREE.Vector3()
-  const picks: Picked[] = []
-  for (const item of itemBoxes(design)) {
-    let sx0 = Infinity
-    let sy0 = Infinity
-    let sx1 = -Infinity
-    let sy1 = -Infinity
-    for (const x of [item.min.x, item.max.x]) {
-      for (const y of [item.min.y, item.max.y]) {
-        for (const z of [item.min.z, item.max.z]) {
-          v.set(x, y, z).project(camera)
-          const px = (v.x * 0.5 + 0.5) * width
-          const py = (1 - (v.y * 0.5 + 0.5)) * height
-          sx0 = Math.min(sx0, px)
-          sy0 = Math.min(sy0, py)
-          sx1 = Math.max(sx1, px)
-          sy1 = Math.max(sy1, py)
-        }
-      }
-    }
-    const inside = sx0 >= left && sx1 <= right && sy0 >= top && sy1 <= bottom
-    const touches = sx1 >= left && sx0 <= right && sy1 >= top && sy0 <= bottom
-    if (crossing ? touches : inside) picks.push(item.pick)
-  }
-  return picks
-}
-
 interface Hit {
   x: number
   y: number
@@ -154,9 +120,14 @@ interface Hit {
   snapped: boolean
 }
 
-/** Another selectable item on this click, not the body that received it. The body then lets that item take the click. */
-function hitsPickable(event: ThreeEvent<MouseEvent>): boolean {
-  return event.intersections.some((hit) => hit.object !== event.object && hit.object.userData.pickable === true)
+/** An item inside the housing is on this click too. The housing then lets that item take the click. */
+function hitsItemInside(event: ThreeEvent<MouseEvent>): boolean {
+  return event.intersections.some((hit) => hit.object.userData.pickable === true && hit.object.userData.shell !== true)
+}
+
+/** The white ball at a trace end is on this click too. The trace around it then lets the ball take the click. */
+function hitsTraceEnd(event: ThreeEvent<MouseEvent>): boolean {
+  return event.intersections.some((hit) => hit.object.userData.end === true)
 }
 
 function Box({ min, max, color, opacity = 1 }: { min: Vec3; max: Vec3; color: string; opacity?: number }) {
@@ -265,6 +236,7 @@ function BuilderWorld({ onMarquee }: { onMarquee: (rect: Marquee | null) => void
   const parts = useStore(builderStore, (s) => s.parts)
   const traces = useStore(builderStore, (s) => s.traces)
   const vias = useStore(builderStore, (s) => s.vias)
+  const saved = useStore(moduleStore, (s) => s.saved)
   const tool = useStore(builderStore, (s) => s.tool)
   const draft = useStore(builderStore, (s) => s.draft)
   const selection = useStore(builderStore, (s) => s.selection)
@@ -282,13 +254,14 @@ function BuilderWorld({ onMarquee }: { onMarquee: (rect: Marquee | null) => void
   const scratch = useMemo(() => ({ dir: new THREE.Vector3(), plane: new THREE.Plane(), hit: new THREE.Vector3(), at: new THREE.Vector3() }), [])
 
   const design = useMemo(() => ({ bodies, groups, parts, traces, vias }), [bodies, groups, parts, traces, vias])
-  const contacts = useMemo(() => designContacts(design), [design])
+  // Add contact changes the saved module, not the design, so the snap points follow both.
+  const contacts = useMemo(() => designContacts(design), [design, saved])
   const dots = useMemo(() => {
     if (!gridOn) return []
     const made = gridDots(designBounds(design), gridSpacing, gridHeight)
     return Array.isArray(made) ? made : []
   }, [gridOn, gridSpacing, gridHeight, design])
-  const snapPoints = useMemo<Vec3[]>(
+  const itemPoints = useMemo<Vec3[]>(
     () => [
       ...contacts,
       ...traces.flatMap((trace) => [
@@ -296,12 +269,12 @@ function BuilderWorld({ onMarquee }: { onMarquee: (rect: Marquee | null) => void
         { x: trace.x1, y: trace.y1, z: trace.z1 },
       ]),
       ...vias.map((via) => ({ x: via.x, y: via.y, z: via.z })),
-      ...dots,
     ],
-    [contacts, traces, vias, dots],
+    [contacts, traces, vias],
   )
+  const snapPoints = useMemo<Vec3[]>(() => [...itemPoints, ...dots], [itemPoints, dots])
 
-  const picked = (pick: Picked) => selection.some((item) => item.kind === pick.kind && item.id === pick.id)
+  const picked = (pick: Picked) => selection.some((item) => item.kind === pick.kind && item.id === pick.id && (pick.kind !== 'trace-end' || item.end === pick.end))
   const planeZ = tool === 'trace' || tool === 'via' ? gridHeight : 0
   // A drawing tool ignores item hits so the click lands on the bed. Select has to put the real
   // raycast back: passing undefined leaves the previous no-op in place, and then nothing can be dragged.
@@ -316,6 +289,45 @@ function BuilderWorld({ onMarquee }: { onMarquee: (rect: Marquee | null) => void
     const snapped = screenSnap(pointer, camera, size.width, size.height, snapPoints) ?? nearestContact(point.x, point.y, snapPoints, SNAP_MM)
     if (snapped) return { x: snapped.x, y: snapped.y, z: snapped.z, snapped: true }
     return { x: point.x, y: point.y, z: planeZ, snapped: false }
+  }
+
+  /**
+   * The point a via click means on an imported housing: a snapped item, else a
+   * grid dot moved onto the surface, else the surface that was clicked. Null
+   * when no imported housing was clicked, or when Height mm sets the height.
+   */
+  const viaOnHousing = (event: ThreeEvent<MouseEvent>): Vec3 | null => {
+    if (gridHeight !== 0) return null
+    const surface = housingHit(parts, event.ray.origin, event.ray.direction)
+    if (!surface) return null
+    const snap = (points: readonly Vec3[]) =>
+      screenSnap(pointer, camera, size.width, size.height, points) ?? nearestContact(surface.x, surface.y, points, SNAP_MM)
+    const item = snap(itemPoints)
+    if (item) return item
+    const dot = snap(dots)
+    return dot ? (housingTopAt(parts, dot.x, dot.y) ?? surface) : surface
+  }
+
+  /**
+   * The contact a via click means: the red point under the pointer, else the
+   * closest contact of the part that was clicked. The housing around a part is
+   * see-through, so the part counts and not the housing in front of it. Null
+   * when no part was meant, or when the click is on a trace or a trace end.
+   */
+  const viaOnPart = (event: ThreeEvent<MouseEvent>): { at: Vec3; under: boolean; on: string } | null => {
+    const near = screenSnap(pointer, camera, size.width, size.height, itemPoints)
+    for (const part of parts) {
+      if (part.housing) continue
+      const contact = near && partContacts(part).find((item) => item.x === near.x && item.y === near.y && item.z === near.z)
+      if (contact) return { at: contact, under: contact.side === 'under', on: `the contact of ${part.libraryId}` }
+    }
+    if (near) return null
+    const hit = partHit(parts, event.ray.origin, event.ray.direction)
+    if (!hit) return null
+    const trace = nearestTracePoint(hit.point.x, hit.point.y, traces, TRACE_WIDTH / 2)
+    if (trace && trace.z > hit.point.z - 0.3) return null
+    if (!hit.contact) return { at: hit.point, under: false, on: hit.part.libraryId }
+    return { at: hit.contact, under: hit.contact.side === 'under', on: `the contact of ${hit.part.libraryId}` }
   }
 
   useEffect(() => {
@@ -354,7 +366,7 @@ function BuilderWorld({ onMarquee }: { onMarquee: (rect: Marquee | null) => void
         const at = local(event)
         box.x1 = at.x
         box.y1 = at.y
-        if (Math.hypot(box.x1 - box.x0, box.y1 - box.y0) > DRAG_PX) onMarquee({ ...box })
+        if (isDrag(box)) onMarquee({ ...box })
       }
     }
     const up = (event: PointerEvent) => {
@@ -368,10 +380,10 @@ function BuilderWorld({ onMarquee }: { onMarquee: (rect: Marquee | null) => void
       if (!box) return
       marqueeRef.current = null
       onMarquee(null)
-      if (Math.hypot(box.x1 - box.x0, box.y1 - box.y0) <= DRAG_PX) return
+      if (!isDrag(box)) return
       const at = local(event)
       const state = builderStore.getState()
-      state.selectMany(windowPicks(box, camera, at.width, at.height, state), event.shiftKey)
+      state.selectMany(windowPicks(box, camera, at.width, at.height, itemBoxes(state)), event.shiftKey)
     }
     el.addEventListener('pointerdown', down)
     el.addEventListener('click', click)
@@ -414,7 +426,8 @@ function BuilderWorld({ onMarquee }: { onMarquee: (rect: Marquee | null) => void
     setHover(hitAt(event.point))
   }
 
-  const onPlaneDown = (event: ThreeEvent<PointerEvent>) => {
+  /** Press on empty space, on the bed or beside it: a selection window starts. */
+  const onEmptyDown = (event: ThreeEvent<PointerEvent>) => {
     if (tool !== 'select' || event.button !== 0) return
     const closer = event.intersections.some((hit) => hit.object !== event.object && hit.object.userData.pickable === true && hit.distance <= event.distance)
     if (closer) return
@@ -434,7 +447,13 @@ function BuilderWorld({ onMarquee }: { onMarquee: (rect: Marquee | null) => void
       return
     }
     if (state.tool === 'via') {
-      const seat = seatVia(hit.x, hit.y, hit.z, state)
+      const onPart = viaOnPart(event)
+      if (onPart) {
+        state.addVia(onPart.at.x, onPart.at.y, onPart.at.z, !onPart.under, onPart.on)
+        return
+      }
+      const at = viaOnHousing(event) ?? hit
+      const seat = seatVia(at.x, at.y, at.z, state)
       state.addVia(seat.x, seat.y, seat.z)
       return
     }
@@ -490,7 +509,7 @@ function BuilderWorld({ onMarquee }: { onMarquee: (rect: Marquee | null) => void
     if (tool !== 'trace' || draft?.tool !== 'trace' || !hover) return null
     const end = orthoPoint(draft, hover)
     const near = nearestContact(end.x, end.y, snapPoints, 0.5)
-    const built = traceRecord({ id: 'preview', x0: draft.x, y0: draft.y, z0: draft.z, x1: end.x, y1: end.y, z1: near ? near.z : draft.z }, contacts, traces)
+    const built = traceRecord({ id: 'preview', x0: draft.x, y0: draft.y, z0: draft.z, x1: end.x, y1: end.y, z1: near ? near.z : draft.z }, contacts, traces, parts)
     return built.ok ? traceBox(built.part) : null
   }, [tool, draft, hover, contacts, snapPoints])
 
@@ -532,14 +551,14 @@ function BuilderWorld({ onMarquee }: { onMarquee: (rect: Marquee | null) => void
           <BodyMesh
             key={body.id}
             body={body}
-            userData={PICKABLE}
+            userData={SHELL}
             raycast={raycastForTool}
             onPointerDown={(event) => {
-              if (hitsPickable(event)) return
+              if (hitsItemInside(event)) return
               grab(pick)(event)
             }}
             onClick={(event) => {
-              if (hitsPickable(event)) return
+              if (hitsItemInside(event)) return
               pickClick(pick)(event)
             }}
           >
@@ -554,39 +573,59 @@ function BuilderWorld({ onMarquee }: { onMarquee: (rect: Marquee | null) => void
           <group key={part.id}>
             <PartBody
               part={part}
-              userData={PICKABLE}
+              userData={part.housing ? SHELL : PICKABLE}
               raycast={raycastForTool}
-              onPointerDown={grab(pick)}
+              onPointerDown={(event) => {
+                if (part.housing && hitsItemInside(event)) return
+                grab(pick)(event)
+              }}
               onClick={(event) => {
                 const state = builderStore.getState()
                 if (state.contactFor === part.id && !wasDrag(event.nativeEvent)) {
                   event.stopPropagation()
-                  state.addContactAt(part.id, event.point.x, event.point.y)
+                  state.addContactAt(part.id, event.point.x, event.point.y, event.point.z)
                   return
                 }
+                if (part.housing && hitsItemInside(event)) return
                 pickClick(pick)(event)
               }}
             >
-              <meshStandardMaterial color={picked(pick) ? SELECTED : part.housing ? '#b4b4b4' : '#285ac8'} side={THREE.DoubleSide} />
+              {part.housing ? (
+                <meshStandardMaterial key="housing" color={picked(pick) ? SELECTED : '#b4b4b4'} side={THREE.DoubleSide} transparent opacity={picked(pick) ? 0.55 : 0.4} depthWrite={false} />
+              ) : (
+                <meshStandardMaterial key="part" color={picked(pick) ? SELECTED : '#285ac8'} side={THREE.DoubleSide} />
+              )}
             </PartBody>
             {partContacts(part).map((contact, index) => (
-              <mesh key={index} position={[contact.x, contact.y, contact.z]} raycast={() => undefined}>
+              // A contact that faces down is under its part, so it shines through. Otherwise it could not be found from above.
+              <mesh key={index} position={[contact.x, contact.y, contact.z]} renderOrder={contact.side ? 5 : 0} raycast={() => undefined}>
                 <sphereGeometry args={[0.45, 16, 12]} />
-                <meshStandardMaterial color="#dc1e1e" />
+                <meshStandardMaterial color="#dc1e1e" depthTest={!contact.side} transparent={!!contact.side} />
               </mesh>
             ))}
           </group>
         )
       })}
       {traces.map((trace) => {
-        const built = traceRecord(trace, contacts, traces)
+        const built = traceRecord(trace, contacts, traces, parts)
         if (!built.ok) return null
         const box = traceBox(built.part)
         const pick: Picked = { kind: 'trace', id: trace.id }
         const hitHeight = Math.max(box.height, 1.6)
         return (
           <group key={trace.id} position={[box.center.x, box.center.y, box.center.z + (hitHeight - box.height) / 2]} rotation={[0, 0, box.rotZ]}>
-            <mesh userData={PICKABLE} raycast={raycastForTool} onPointerDown={grab(pick)} onClick={pickClick(pick)}>
+            <mesh
+              userData={PICKABLE}
+              raycast={raycastForTool}
+              onPointerDown={(event) => {
+                if (hitsTraceEnd(event)) return
+                grab(pick)(event)
+              }}
+              onClick={(event) => {
+                if (hitsTraceEnd(event)) return
+                pickClick(pick)(event)
+              }}
+            >
               <boxGeometry args={[box.length, box.width, hitHeight]} />
               <meshBasicMaterial transparent opacity={0} depthWrite={false} />
             </mesh>
@@ -605,7 +644,7 @@ function BuilderWorld({ onMarquee }: { onMarquee: (rect: Marquee | null) => void
             <mesh
               key={`${trace.id}-end-${end}`}
               position={at as [number, number, number]}
-              userData={PICKABLE}
+              userData={TRACE_END}
               raycast={raycastForTool}
               onPointerDown={grab(pick)}
               onClick={pickClick(pick)}
@@ -623,9 +662,9 @@ function BuilderWorld({ onMarquee }: { onMarquee: (rect: Marquee | null) => void
         </mesh>
       )}
       {draft?.tool === 'trace' && (
-        <mesh position={[draft.x, draft.y, draft.z]} raycast={() => undefined}>
+        <mesh position={[draft.x, draft.y, draft.z]} renderOrder={6} raycast={() => undefined}>
           <sphereGeometry args={[0.5, 16, 12]} />
-          <meshStandardMaterial color="#ffffff" />
+          <meshStandardMaterial color="#ffffff" depthTest={false} transparent />
         </mesh>
       )}
       {vias.map((via) => {
@@ -646,9 +685,9 @@ function BuilderWorld({ onMarquee }: { onMarquee: (rect: Marquee | null) => void
         )
       })}
       {hover?.snapped && tool !== 'select' && (
-        <mesh position={[hover.x, hover.y, hover.z]} raycast={() => undefined}>
+        <mesh position={[hover.x, hover.y, hover.z]} renderOrder={6} raycast={() => undefined}>
           <sphereGeometry args={[0.7, 16, 12]} />
-          <meshStandardMaterial color="#f2d15c" transparent opacity={0.8} />
+          <meshStandardMaterial color="#f2d15c" transparent opacity={0.8} depthTest={false} />
         </mesh>
       )}
       {dotPositions.length > 0 && (
@@ -659,9 +698,11 @@ function BuilderWorld({ onMarquee }: { onMarquee: (rect: Marquee | null) => void
           <pointsMaterial color="#d0d0d0" size={3} sizeAttenuation={false} />
         </points>
       )}
-      <mesh position={[135, 135, planeZ]} onPointerMove={onPlaneMove} onPointerDown={onPlaneDown} onClick={onPlaneClick}>
+      <Backdrop onDown={onEmptyDown} />
+      <mesh position={[135, 135, planeZ]} onPointerMove={onPlaneMove} onPointerDown={onEmptyDown} onClick={onPlaneClick}>
         <planeGeometry args={[900, 900]} />
-        <meshBasicMaterial transparent opacity={0} depthWrite={false} />
+        {/* The drawing tools also work when the view looks up from below. */}
+        <meshBasicMaterial transparent opacity={0} depthWrite={false} side={tool === 'select' ? THREE.FrontSide : THREE.DoubleSide} />
       </mesh>
       <OrbitControls
         makeDefault
@@ -679,17 +720,7 @@ export default function BuilderScene() {
       <Canvas camera={{ position: [10, -22, 24], fov: 40, near: 0.1, far: 5000 }}>
         <BuilderWorld onMarquee={setMarquee} />
       </Canvas>
-      {marquee && (
-        <div
-          className={marquee.x1 < marquee.x0 ? 'builder-marquee crossing' : 'builder-marquee'}
-          style={{
-            left: Math.min(marquee.x0, marquee.x1),
-            top: Math.min(marquee.y0, marquee.y1),
-            width: Math.abs(marquee.x1 - marquee.x0),
-            height: Math.abs(marquee.y1 - marquee.y0),
-          }}
-        />
-      )}
+      <MarqueeBox rect={marquee} />
     </div>
   )
 }

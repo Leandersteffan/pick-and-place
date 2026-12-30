@@ -100,6 +100,13 @@ def test_a_wrong_tamp_depth_fails():
     assert any("tamp 2 goes to Z" in e for e in errors), errors
 
 
+def test_a_trace_placed_before_the_part_it_touches_fails():
+    spec, gcode, tray, housing = load(RHINO)
+    swapped = gcode.replace(";Placing PCB #3", ";Placing PCB #1").replace(";Placing TRACE_CLOTH #1", ";Placing TRACE_CLOTH #3")
+    errors = check(spec, swapped, tray, housing)
+    assert any("part 1 is a trace on a contact of part 3" in e for e in errors), errors
+
+
 def test_two_slices_of_the_same_file_compare_equal():
     _spec, gcode, _tray, _housing = load(RHINO)
     assert compare(gcode, gcode) == []

@@ -12,6 +12,7 @@ import { bodiesBounds, bodySize, describe, LAYER_MM, maxRadius, PRINTERS, type B
 import { LIBRARY } from './library'
 import { loadLibraryMesh } from './libraryMeshes'
 import { moduleStore } from './moduleStore'
+import { moduleFromStl, modulesFit, TOO_BIG } from './modules'
 import { generateTray, sliceDesign } from './slice'
 
 function openViewer() {
@@ -178,6 +179,13 @@ function Coordinates() {
             : null
         })}
       {selection
+        .filter((pick) => pick.kind === 'trace-end')
+        .map((pick) => {
+          const trace = traces.find((item) => item.id === pick.id)
+          if (!trace) return null
+          return pick.end === 1 ? readout('Trace end', trace.x1, trace.y1, trace.z1) : readout('Trace end', trace.x0, trace.y0, trace.z0)
+        })}
+      {selection
         .filter((pick) => pick.kind === 'via')
         .map((pick) => {
           const via = vias.find((item) => item.id === pick.id)
@@ -245,14 +253,30 @@ function HousingHeight() {
 
 function PartsMenu({ modules }: { modules: { id: string }[] }) {
   const file = useRef<HTMLInputElement>(null)
+  const [pending, setPending] = useState<{ name: string; bytes: Uint8Array } | null>(null)
   const onImport = (event: ChangeEvent<HTMLInputElement>) => {
     const picked = event.target.files?.[0]
     event.target.value = ''
     if (!picked) return
     void picked.arrayBuffer().then((buffer) => {
-      const id = moduleStore.getState().importStl(picked.name, new Uint8Array(buffer))
-      if (id) builderStore.getState().placePart(id)
-    }).catch(() => moduleStore.setState({ message: 'That STL could not be read.' }))
+      const bytes = new Uint8Array(buffer)
+      const parsed = moduleFromStl(picked.name.replace(/\.stl$/i, '').trim() || 'Import', bytes)
+      if (typeof parsed === 'string') {
+        builderStore.setState({ message: parsed })
+        return
+      }
+      setPending({ name: picked.name, bytes })
+      builderStore.setState({ message: `Import ${picked.name} as a part or as the housing.` })
+    }).catch(() => builderStore.setState({ message: 'That STL could not be read.' }))
+  }
+  const finish = (housing: boolean) => {
+    if (!pending) return
+    const id = moduleStore.getState().importStl(pending.name, pending.bytes, housing)
+    setPending(null)
+    if (id) {
+      builderStore.getState().placePart(id)
+      if (!modulesFit()) builderStore.setState({ message: `${builderStore.getState().message} ${TOO_BIG}` })
+    } else builderStore.setState({ message: moduleStore.getState().message })
   }
   return (
     <>
@@ -282,7 +306,16 @@ function PartsMenu({ modules }: { modules: { id: string }[] }) {
           </optgroup>
         )}
       </select>
-      <button type="button" title="The file name is only the name. Click the part: the note on the right says Slice cuts it out of the housing." onClick={() => file.current?.click()}>Import</button>
+      {pending ? (
+        <>
+          <span className="builder-note">Import {pending.name} as</span>
+          <button type="button" onClick={() => finish(false)}>Part</button>
+          <button type="button" onClick={() => finish(true)}>Housing</button>
+          <button type="button" onClick={() => setPending(null)}>Cancel</button>
+        </>
+      ) : (
+        <button type="button" title="The file name is only the name. After the file is chosen, pick Part or Housing." onClick={() => file.current?.click()}>Import</button>
+      )}
       <input ref={file} type="file" accept=".stl,model/stl" hidden onChange={onImport} />
     </>
   )
@@ -350,7 +383,7 @@ function ContactButton() {
   const on = contactFor === part.id
   return (
     <button type="button" onClick={() => builderStore.getState().setContactFor(on ? null : part.id)}>
-      {on ? 'Click the top of the part' : 'Add contact'}
+      {on ? 'Click a face of the part' : 'Add contact'}
     </button>
   )
 }
@@ -484,7 +517,7 @@ export default function Builder() {
         <HousingHeight />
         <h2>Selection</h2>
         <p className="builder-note">
-          Import an STL. It starts as a placed part. Click it and press Make this the housing to print that mesh as the housing, and to place other parts and traces in it.
+          Import an STL, then choose Part or Housing. A part is cut out and picked up. A housing is printed, and traces and other parts are cut out of it. Add contact sits on the face you click.
         </p>
         <RoleNote />
         <ContactButton />

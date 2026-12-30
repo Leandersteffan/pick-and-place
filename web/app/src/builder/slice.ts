@@ -6,8 +6,9 @@ import { applySliceResponse, regenerate } from '../backend/regenerate'
 import { readStl, writeBinaryStl } from '../io/stl'
 import type { Project } from '../model/project'
 import { compileProject } from './compileProject'
-import { clearanceBounds, isHousing, type Body, type Design } from './design'
+import { clearanceBounds, isHousing, pauseLayerOf, printedTop, type Body, type Design } from './design'
 import { loadLibraryMesh } from './libraryMeshes'
+import { isBuiltIn } from './partSurface'
 
 export type SliceOutcome = { ok: true; project: Project; message: string } | { ok: false; message: string }
 
@@ -115,9 +116,40 @@ function moved(bytes: Uint8Array, dx: number, dy: number, dz: number): Uint8Arra
   return writeBinaryStl(positions)
 }
 
-/** The cutters Slice takes out of the housing: one groove per trace, one Subtract solid per part. */
-export async function pocketCutters(design: Design, project: Project): Promise<{ name: string; bytes: Uint8Array }[] | string> {
+/** Room past the ends of such a trace. The nozzle never presses closer than 1.4 mm to an end, so this only lets the trace drop in, and the outer wall stays closed. */
+const OPENING_END = 0.2
+
+/** Room beside a trace or via that goes in deeper than the printed height, so the nozzle fits. */
+function openingMargin(depth: number): number {
+  return Math.min(depth, 1.5)
+}
+
+/**
+ * The cutters Slice takes out of the housing: one groove per trace, one Subtract
+ * solid per part. A trace or via that waits for a part below it also gets an
+ * opening up to the height the housing has by then. `opened` holds the pocket of
+ * a part that is wider below than above, see openParts.
+ */
+export async function pocketCutters(design: Design, project: Project, opened: ReadonlyMap<string, Uint8Array> = new Map()): Promise<{ name: string; bytes: Uint8Array }[] | string> {
   const cutters: { name: string; bytes: Uint8Array }[] = []
+  project.spec.parts.forEach((part, index) => {
+    if ((part.type !== 'plug' && part.type !== 'trace_cloth' && part.type !== 'trace_braid') || part.pause_layer <= pauseLayerOf(part.place.z)) return
+    const surface = printedTop(part.pause_layer)
+    const side = openingMargin(surface - part.place.z)
+    const half = part.type === 'plug' ? part.radius + side : part.width / 2 + side
+    const line = part.type === 'plug' ? [part.place, part.place] : [part.line_from, part.line_to]
+    const along = part.type === 'plug' ? half : OPENING_END
+    const flat = part.type !== 'plug' && part.horizontal
+    const dx = part.type === 'plug' || flat ? along : half
+    const dy = part.type === 'plug' || !flat ? along : half
+    cutters.push({
+      name: `opening-${index}.stl`,
+      bytes: boxStl(
+        Math.min(line[0].x, line[1].x) - dx, Math.min(line[0].y, line[1].y) - dy, part.place.z - part.height,
+        Math.max(line[0].x, line[1].x) + dx, Math.max(line[0].y, line[1].y) + dy, surface,
+      ),
+    })
+  })
   project.spec.parts.forEach((part, index) => {
     if (part.type !== 'trace_cloth' && part.type !== 'trace_braid') return
     const half = part.width / 2
@@ -131,11 +163,53 @@ export async function pocketCutters(design: Design, project: Project): Promise<{
   })
   for (const placement of design.parts) {
     if (isHousing(placement)) continue
-    const bytes = await loadLibraryMesh(placement.libraryId, 'subtract')
+    const bytes = opened.get(placement.libraryId) ?? (await loadLibraryMesh(placement.libraryId, 'subtract'))
     if (!bytes) return `The pocket of ${placement.libraryId} did not load.`
     cutters.push({ name: `${placement.libraryId}-${placement.id}.stl`, bytes: moved(bytes, placement.x, placement.y, placement.z) })
   }
   return cutters
+}
+
+/**
+ * A part comes in from above. Where an imported or drawn part is wider below
+ * than above, a pocket with the shape of the part would be closed over that
+ * lower rim, and the part could not get in, neither into the housing nor into
+ * the tray. The server gives back such a part filled up to its top. A part that
+ * needs nothing is not in the map, so its slice stays as it was.
+ */
+export async function openParts(design: Design, fetchImpl: FetchLike = defaultFetch()): Promise<Map<string, Uint8Array> | string> {
+  const opened = new Map<string, Uint8Array>()
+  const ids = new Set(design.parts.filter((part) => !isHousing(part) && !isBuiltIn(part.libraryId)).map((part) => part.libraryId))
+  for (const id of ids) {
+    const bytes = await loadLibraryMesh(id, 'subtract')
+    if (!bytes) return `The pocket of ${id} did not load.`
+    const form = new FormData()
+    form.append('mesh', new Blob([bytes as BlobPart]), `${id}.stl`)
+    let res: Response
+    try {
+      res = await fetchImpl(apiUrl('/api/open'), { method: 'POST', body: form })
+    } catch (err) {
+      return `The slice server is not running. Start it from web/server. (${(err as Error).message})`
+    }
+    const body = (await readJson(res)) as { opened?: boolean; mesh_stl_b64?: string; detail?: string } | null
+    if (res.status === 404 || res.status === 405) return 'The slice server is older than this page. Stop it and start it again from web/server.'
+    if (res.status >= 502) return 'The slice server is not running. Start it from web/server.'
+    if (!res.ok || !body) return body?.detail ?? `The pocket of ${id} failed (HTTP ${res.status}).`
+    if (body.opened && body.mesh_stl_b64) opened.set(id, base64ToBytes(body.mesh_stl_b64))
+  }
+  return opened
+}
+
+/** The project files, with the filled shape for every part that needs an open pocket. The tray pocket is cut from these. */
+function withOpenParts(design: Design, project: Project, opened: ReadonlyMap<string, Uint8Array>): Project['files'] {
+  const files = { ...project.files }
+  const records = project.spec.parts.filter((part) => part.type === 'pcb' || part.type === 'print')
+  design.parts.filter((part) => !isHousing(part)).forEach((placement, index) => {
+    const bytes = opened.get(placement.libraryId)
+    const record = records[index]
+    if (bytes && record && 'mesh' in record) files[record.mesh] = moved(bytes, placement.x, placement.y, placement.z)
+  })
+  return files
 }
 
 async function cutHousing(housings: { name: string; bytes: Uint8Array }[], cutters: { name: string; bytes: Uint8Array }[], fetchImpl: FetchLike) {
@@ -167,7 +241,10 @@ export async function generateTray(
   await Promise.all(design.parts.map((part) => loadLibraryMesh(part.libraryId)))
   const compiled = compileProject(design)
   if (!compiled.ok) return { ok: false, message: compiled.error }
-  const { spec, files } = compiled.project
+  const opened = await openParts(design, fetchImpl)
+  if (typeof opened === 'string') return { ok: false, message: opened }
+  const { spec } = compiled.project
+  const files = withOpenParts(design, compiled.project, opened)
   const bounds = clearanceBounds(design)
   const form = new FormData()
   form.append('spec', JSON.stringify(spec))
@@ -191,7 +268,7 @@ export async function generateTray(
   const message = !bounds
     ? 'The tray is at the origin. Add a housing and press Generate tray again to leave the 10 mm gap.'
     : clearance > 0
-      ? `The tray moved ${clearance.toFixed(1)} mm in -Y so it is 10 mm clear of the nearest point of the build. The housing stayed where you built it. Press Generate tray again after you add traces or parts.`
+      ? `The tray moved ${clearance.toFixed(1)} mm in -Y so it is 10 mm clear of the nearest point of the build. The housing stayed where you built it. If the tray is beside the bed here, that is fine: Slice moves everything onto the bed. Press Generate tray again after you add traces or parts.`
       : 'The tray already clears the build by 10 mm. Press Generate tray again after you add traces or parts.'
   return { ok: true, positions, clearance, message }
 }
@@ -202,7 +279,9 @@ export async function sliceDesign(design: Design, fetchImpl: FetchLike = default
   const compiled = compileProject(design)
   if (!compiled.ok) return { ok: false, message: compiled.error }
   const project = compiled.project
-  const cutters = await pocketCutters(design, project)
+  const opened = await openParts(design, fetchImpl)
+  if (typeof opened === 'string') return { ok: false, message: opened }
+  const cutters = await pocketCutters(design, project, opened)
   if (typeof cutters === 'string') return { ok: false, message: cutters }
   const housings = design.bodies.map((body, index) => ({ name: `body-${index}.stl`, bytes: bodyStl(body) }))
   for (const part of design.parts) {
@@ -219,7 +298,7 @@ export async function sliceDesign(design: Design, fetchImpl: FetchLike = default
     files: { ...project.files, [project.spec.housing]: cut.housing },
     traceGeometryDirty: false,
   }
-  const result = await regenerate(ready, { fetchImpl, writeOutput: true })
+  const result = await regenerate({ ...ready, files: { ...withOpenParts(design, project, opened), [project.spec.housing]: cut.housing } }, { fetchImpl, writeOutput: true })
   if (!result.ok) {
     const f = result.failure
     const detail = f.errors?.length ? ` ${f.errors.map((e) => e.message).join(' ')}` : ''
