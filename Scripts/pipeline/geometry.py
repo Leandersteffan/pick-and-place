@@ -256,6 +256,10 @@ def rewrite_bed_mesh(path, bounds, shift):
 
 _MOTION_WORD = re.compile(r"([XYIJ])(-?(?:\d+\.?\d*|\.\d+))")
 _YAW_MARGIN = 0.4
+# Share of the printed points that may lie outside the mesh before its turn is doubted.
+_YAW_OUTSIDE = 0.01
+# Another turn wins only when it leaves less than this part of those points outside.
+_YAW_CLEARER = 0.75
 
 
 def _fmt_num(value):
@@ -343,9 +347,90 @@ def yaw_to_mesh(mesh_path, gcode_path):
 
     scores = {angle: score(angle) for angle in (0, 90, 180, 270)}
     best = min(scores, key=scores.get)
-    if best != 0 and scores[best] + _YAW_MARGIN < scores[0]:
-        return best
-    return 0
+    if best == 0 or not scores[best] + _YAW_MARGIN < scores[0]:
+        best = 0
+    # From above, a rectangle looks the same after half a turn. The layers tell which way round it is.
+    others = [angle for angle in scores if angle != best]
+    return _yaw_by_layers(mesh_path, gcode_path, best, others, printed_centre, centre)
+
+
+def _printed_layers(gcode_path):
+    """Points about 1 mm apart on the printed lines, by height."""
+    with open(gcode_path, "r", encoding="utf-8", errors="replace") as handle:
+        lines = handle.readlines()
+    span = _layer_span(lines)
+    layers = {}
+    height = x = y = None
+    for line in lines[span[0]:span[1]]:
+        if line.startswith(";Z:"):
+            height = float(line[3:])
+            continue
+        body = line.split(";", 1)[0]
+        if not re.match(r"\s*[Gg]0*([0-3])(?!\d)", body):
+            continue
+        words = {key: float(value) for key, value in _MOTION_WORD.findall(body)}
+        nx, ny = words.get("X", x), words.get("Y", y)
+        extruding = re.search(r"\bE(-?(?:\d+\.?\d*|\.\d+))", body)
+        if extruding and float(extruding.group(1)) > 0 and height is not None and None not in (x, y, nx, ny) and (nx, ny) != (x, y):
+            steps = max(1, int(math.hypot(nx - x, ny - y)))
+            layers.setdefault(height, []).extend((x + (nx - x) * (i + 0.5) / steps, y + (ny - y) * (i + 0.5) / steps) for i in range(steps))
+        x, y = nx, ny
+    return layers
+
+
+def _section(triangles, height):
+    cuts = []
+    for triangle in triangles:
+        cut = []
+        for index in range(3):
+            a, b = triangle[index], triangle[(index + 1) % 3]
+            if (a[2] > height) != (b[2] > height):
+                part = (height - a[2]) / (b[2] - a[2])
+                cut.append((a[0] + part * (b[0] - a[0]), a[1] + part * (b[1] - a[1])))
+        if len(cut) == 2:
+            cuts.append(cut)
+    return cuts
+
+
+def _inside(x, y, cuts):
+    crossings = 0
+    for (ax, ay), (bx, by) in cuts:
+        if (ay > y) != (by > y) and x < ax + (y - ay) / (by - ay) * (bx - ax):
+            crossings += 1
+    return crossings % 2 == 1
+
+
+def _yaw_by_layers(mesh_path, gcode_path, chosen, others, printed_centre, centre):
+    """Keeps `chosen` unless it puts plastic where the mesh has none and another turn does not."""
+    if not mesh_path.lower().endswith(".stl"):
+        return chosen
+    corners = _vertices(mesh_path)
+    triangles = [corners[i:i + 3] for i in range(0, len(corners) - 2, 3)]
+    layers = _printed_layers(gcode_path)
+    samples = []
+    for height in _sample(sorted(layers), 12):
+        cuts = _section(triangles, height - 0.1)
+        if cuts:
+            samples.append((cuts, _sample(layers[height], 300)))
+    total = sum(len(points) for _, points in samples)
+    if total == 0:
+        return chosen
+
+    def outside(angle):
+        count = 0
+        for cuts, points in samples:
+            for item in points:
+                x, y = _rotate_xy(item[0], item[1], angle, printed_centre)
+                if not _inside(x - printed_centre[0] + centre[0], y - printed_centre[1] + centre[1], cuts):
+                    count += 1
+        return count / float(total)
+
+    wrong = outside(chosen)
+    if wrong < _YAW_OUTSIDE:
+        return chosen
+    shares = {angle: outside(angle) for angle in others}
+    best = min(shares, key=shares.get)
+    return best if shares[best] < wrong * _YAW_CLEARER else chosen
 
 
 def _set_word(line, axis, value, present):
