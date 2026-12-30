@@ -6,14 +6,17 @@ import { modeStore } from '../store/modeStore'
 import { projectStore } from '../store/projectStore'
 import { uiStore } from '../store/uiStore'
 import BuilderScene from './BuilderScene'
+import { builderTour } from './builderTour'
 import { builderStore, type Picked, type Tool } from './builderStore'
 import { compileProject } from './compileProject'
 import { bodiesBounds, bodySize, describe, LAYER_MM, maxRadius, PRINTERS, type Body, type Placement } from './design'
+import { typing } from './keys'
 import { LIBRARY } from './library'
 import { loadLibraryMesh } from './libraryMeshes'
 import { moduleStore } from './moduleStore'
 import { moduleFromStl, modulesFit, TOO_BIG } from './modules'
 import { generateTray, sliceDesign } from './slice'
+import Tutorial, { useRing } from './Tutorial'
 
 function openViewer() {
   const design = builderStore.getState()
@@ -73,11 +76,6 @@ async function onSlice(setBusy: (busy: string | null) => void) {
   } finally {
     setBusy(null)
   }
-}
-
-function typing(target: EventTarget | null): boolean {
-  const el = target as HTMLElement | null
-  return !!el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable)
 }
 
 function num(text: string): number {
@@ -254,6 +252,7 @@ function HousingHeight() {
 function PartsMenu({ modules }: { modules: { id: string }[] }) {
   const file = useRef<HTMLInputElement>(null)
   const [pending, setPending] = useState<{ name: string; bytes: Uint8Array } | null>(null)
+  const ring = useRing(builderTour)
   const onImport = (event: ChangeEvent<HTMLInputElement>) => {
     const picked = event.target.files?.[0]
     event.target.value = ''
@@ -282,6 +281,7 @@ function PartsMenu({ modules }: { modules: { id: string }[] }) {
     <>
       <select
         aria-label="Parts"
+        className={ring('parts')}
         value=""
         onChange={(event) => {
           const id = event.target.value
@@ -314,7 +314,7 @@ function PartsMenu({ modules }: { modules: { id: string }[] }) {
           <button type="button" onClick={() => setPending(null)}>Cancel</button>
         </>
       ) : (
-        <button type="button" title="The file name is only the name. After the file is chosen, pick Part or Housing." onClick={() => file.current?.click()}>Import</button>
+        <button type="button" className={ring('import')} title="The file name is only the name. After the file is chosen, pick Part or Housing." onClick={() => file.current?.click()}>Import</button>
       )}
       <input ref={file} type="file" accept=".stl,model/stl" hidden onChange={onImport} />
     </>
@@ -403,6 +403,7 @@ export default function Builder() {
   const modules = useStore(moduleStore, (s) => s.saved)
   const printer = useStore(builderStore, (s) => s.printer)
   const [busy, setBusy] = useState<string | null>(null)
+  const ring = useRing(builderTour)
   const lines = describe({ bodies, groups, parts, traces, vias })
 
   useEffect(() => {
@@ -443,7 +444,7 @@ export default function Builder() {
   }, [])
 
   const toolButton = (id: Tool, label: string) => (
-    <button type="button" className={tool === id ? 'active' : undefined} onClick={() => builderStore.getState().setTool(id)}>
+    <button type="button" className={`${tool === id ? 'active' : ''} ${ring(id)}`} onClick={() => builderStore.getState().setTool(id)}>
       {label}
     </button>
   )
@@ -452,16 +453,16 @@ export default function Builder() {
     <div className="builder">
       <header className="app-toolbar builder-toolbar">
         <strong>Builder</strong>
-        <button type="button" title="Undo" aria-label="Undo" disabled={past === 0} onClick={() => builderStore.getState().undo()}>↩</button>
-        <button type="button" title="Redo" aria-label="Redo" disabled={future === 0} onClick={() => builderStore.getState().redo()}>↪</button>
+        <button type="button" className={ring('undo')} title="Undo" aria-label="Undo" disabled={past === 0} onClick={() => builderStore.getState().undo()}>↩</button>
+        <button type="button" className={ring('undo')} title="Redo" aria-label="Redo" disabled={future === 0} onClick={() => builderStore.getState().redo()}>↪</button>
         {toolButton('housing', 'Draw box')}
         {toolButton('trace', 'Draw trace')}
         {toolButton('via', 'Add via')}
         {toolButton('select', 'Select')}
         <span className="toolbar-sep" />
         <PartsMenu modules={modules} />
-        <button type="button" onClick={() => modeStore.getState().showModule()}>Make module</button>
-        <label>
+        <button type="button" className={ring('module')} onClick={() => modeStore.getState().showModule()}>Make module</button>
+        <label className={ring('printer')}>
           Printer{' '}
           <select value={printer} onChange={(event) => builderStore.getState().setPrinter(event.target.value)}>
             {PRINTERS.map((item) => (
@@ -483,7 +484,7 @@ export default function Builder() {
             style={{ width: '4em' }}
           />
         </label>
-        <label>
+        <label className={ring('grid')}>
           Height mm{' '}
           <input
             type="number"
@@ -493,24 +494,26 @@ export default function Builder() {
             style={{ width: '4em' }}
           />
         </label>
-        <button type="button" onClick={() => builderStore.getState().showGrid()}>Show grid</button>
+        <button type="button" className={ring('grid')} onClick={() => builderStore.getState().showGrid()}>Show grid</button>
         <button type="button" onClick={() => builderStore.getState().hideGrid()}>Hide grid</button>
         <span className="toolbar-sep" />
-        <button type="button" onClick={() => builderStore.getState().removeSelected()}>Delete</button>
-        <button type="button" onClick={() => builderStore.getState().clear()}>Clear</button>
+        <button type="button" className={ring('delete')} onClick={() => builderStore.getState().removeSelected()}>Delete</button>
+        <button type="button" className={ring('delete')} onClick={() => builderStore.getState().clear()}>Clear</button>
         <span className="toolbar-sep" />
-        <button type="button" disabled={busy !== null} onClick={() => void onGenerateTray(setBusy)}>
+        <button type="button" className={ring('tray')} disabled={busy !== null} onClick={() => void onGenerateTray(setBusy)}>
           {busy === 'tray' ? 'Building tray...' : 'Generate tray'}
         </button>
         <button type="button" disabled={busy !== null} onClick={onRemoveTray}>Remove tray</button>
-        <button type="button" className="slice" disabled={busy !== null} onClick={() => void onSlice(setBusy)}>
+        <button type="button" className={`slice ${ring('slice')}`} disabled={busy !== null} onClick={() => void onSlice(setBusy)}>
           {busy === 'slice' ? 'Slicing...' : 'Slice'}
         </button>
         <span className="toolbar-fill" />
-        <button type="button" onClick={openViewer}>Viewer</button>
+        <button type="button" title="Explains the builder, card by card. Your drawing stays as it is." onClick={() => builderTour.store.getState().start()}>Tutorial</button>
+        <button type="button" className={ring('viewer')} onClick={openViewer}>Viewer</button>
       </header>
       <main className="builder-viewport">
         <BuilderScene />
+        <Tutorial tour={builderTour} />
       </main>
       <aside className="builder-side">
         <p className="builder-message">{message}</p>

@@ -78,8 +78,14 @@ export interface ModuleState {
   editBodyCorner(id: string, axis: 'x' | 'y' | 'z', value: number): void
   editBodySize(id: string, axis: 'x' | 'y' | 'z', value: number): void
   editBodyRadius(id: string, value: number): void
+  /** Everything on the page: the bodies or the imported shape, and the contacts. */
+  selectAll(): void
+  /** Deletes what is selected. A body or an imported shape takes the contacts on it along. */
   removeSelected(): void
-  reset(): void
+  /** Drops a half drawn body and goes back to Select. */
+  cancelDraft(): void
+  /** Empties the page. Saved modules stay, and undo brings it back. */
+  clear(): void
   save(): Promise<void>
   /** Stores a module from an imported JSON file. A built-in name is refused. The same name replaces the saved one. */
   importText(text: string): void
@@ -115,6 +121,11 @@ export interface Imported {
 /** The imported mesh in `selection`, next to the ids of drawn bodies. */
 export const IMPORTED = 'imported'
 
+/** A contact in `selection`, by its place in the list. */
+export function contactPick(index: number): string {
+  return `contact:${index}`
+}
+
 /** What a trace on this contact will do, or an empty sentence for a contact on the top face. */
 export function contactHint(side: ContactSide, z: number, top: number): string {
   if (side === 'under') return 'It faces down, so its trace goes in before the part, right below the contact.'
@@ -135,13 +146,13 @@ function gid(): string {
 const HINT: Record<ModuleTool, string> = {
   body: 'Click the first base corner of a body. Each body you draw is one more box in the module.',
   contact: 'Click the top of a body. The contact sits on that face, and a trace that ends there is printed 0.2 mm above the body.',
-  select: 'Click a body to select it, Shift-click adds. Drag a window: left to right takes what is fully inside, right to left takes what it touches. The arrows undo and redo.',
+  select: 'Click a body or a contact to select it, Shift-click adds. Drag a window: left to right takes what is fully inside, right to left takes what it touches. Delete or Backspace removes it.',
 }
 
 /** The same tools while an imported mesh is open. */
 const IMPORTED_HINT = {
   contact: 'Click a face of the imported shape. The contact sits exactly there, also on a lower face or from below.',
-  select: 'Drag the imported shape to move it. Its contacts move with it. The numbers on the right move it exactly, also in Z.',
+  select: 'Drag the imported shape to move it. Its contacts move with it. The numbers on the right move it exactly, also in Z. Delete or Backspace removes it.',
 }
 
 interface ModuleShot {
@@ -186,8 +197,9 @@ function record(get: () => ModuleState, set: (partial: Partial<ModuleState>) => 
 const stored = loadStoredModules()
 for (const module of stored) activateModule(module)
 
-function selectedIds(selection: string[]): string[] {
-  return selection
+/** The drawn bodies in the selection, without contacts and the imported shape. */
+function pickedBodies({ selection, bodies }: ModuleState): string[] {
+  return selection.filter((id) => bodies.some((body) => body.id === id))
 }
 
 export const moduleStore = createStore<ModuleState>()((set, get) => ({
@@ -262,7 +274,7 @@ export const moduleStore = createStore<ModuleState>()((set, get) => ({
       return
     }
     const contacts = [...get().contacts, point]
-    record(get, set, { contacts, contactZ: point.z }, `Contact on the top at Z ${mm(point.z)}. A trace that ends here is printed 0.2 mm above the body.`)
+    record(get, set, { contacts, contactZ: point.z, selection: [contactPick(contacts.length - 1)] }, `Contact on the top at Z ${mm(point.z)}. A trace that ends here is printed 0.2 mm above the body.`)
   },
 
   removeLastContact() {
@@ -271,11 +283,12 @@ export const moduleStore = createStore<ModuleState>()((set, get) => ({
       set({ message: 'There are no contacts to remove.' })
       return
     }
-    record(get, set, { contacts: contacts.slice(0, -1) }, `${contacts.length - 1} contacts left.`)
+    record(get, set, { contacts: contacts.slice(0, -1), selection: [] }, `${contacts.length - 1} contacts left.`)
   },
 
   clearContacts() {
-    record(get, set, { contacts: [] }, 'Contacts cleared. A module with no contacts is a print, not a pcb.')
+    const selection = get().selection.filter((id) => !get().contacts.some((_, index) => id === contactPick(index)))
+    record(get, set, { contacts: [], selection }, 'Contacts cleared. A module with no contacts is a print, not a pcb.')
   },
 
   undo() {
@@ -317,7 +330,7 @@ export const moduleStore = createStore<ModuleState>()((set, get) => ({
   },
 
   group() {
-    const ids = selectedIds(get().selection)
+    const ids = pickedBodies(get())
     if (ids.length < 2) {
       set({ message: 'Select two or more bodies to group.' })
       return
@@ -341,15 +354,19 @@ export const moduleStore = createStore<ModuleState>()((set, get) => ({
       set({ message: 'The move has to be numbers.' })
       return
     }
-    const ids = selectedIds(get().selection)
-    if (ids.length === 0) {
-      set({ message: 'Select a body first.' })
+    const { imported, selection } = get()
+    const ids = pickedBodies(get())
+    if (selection.length === 0) {
+      set({ message: 'Select something first.' })
       return
     }
     if (dx === 0 && dy === 0 && dz === 0) return
-    const imported = get().imported
-    if (imported && ids.includes(IMPORTED)) {
+    if (imported && selection.includes(IMPORTED)) {
       record(get, set, { imported: { ...imported, x: imported.x + dx, y: imported.y + dy, z: imported.z + dz } }, 'Moved. The contacts moved with it.')
+      return
+    }
+    if (ids.length === 0) {
+      set({ message: 'A contact stays where it was clicked. Delete it and click the new place.' })
       return
     }
     const chosen = groupMates(ids, get().groups)
@@ -391,26 +408,55 @@ export const moduleStore = createStore<ModuleState>()((set, get) => ({
     record(get, set, { bodies: get().bodies.map((body) => (body.id === id ? setBodyRadius(body, value) : body)) }, 'Changed the corner radius.')
   },
 
+  selectAll() {
+    const { bodies, contacts, imported } = get()
+    const all = [...(imported ? [IMPORTED] : bodies.map((body) => body.id)), ...contacts.map((_, index) => contactPick(index))]
+    set({ selection: all, message: all.length === 0 ? 'There is nothing here to select.' : `${all.length} selected.` })
+  },
+
   removeSelected() {
     const ids = new Set(get().selection)
     if (ids.size === 0) {
-      set({ message: 'Select a body first.' })
+      set({ message: 'Nothing is selected. Press Select and click what should go.' })
       return
     }
     if (get().imported && ids.has(IMPORTED)) {
-      record(get, set, { imported: null, contacts: [], selection: [] }, 'Removed the imported shape. The arrow brings it back.')
+      record(get, set, { imported: null, contacts: [], selection: [] }, 'Deleted the imported shape. The arrow brings it back.')
       return
     }
     const bodies = get().bodies.filter((body) => !ids.has(body.id))
+    const gone = get().bodies.filter((body) => ids.has(body.id))
+    // A contact on a deleted body goes with it, unless another body is right under it too.
+    const contacts = get().contacts.filter(
+      (contact, index) => !ids.has(contactPick(index)) && (!contactOnTopFace(contact, gone) || contactOnTopFace(contact, bodies)),
+    )
     const liveIds = new Set(bodies.map((body) => body.id))
     const groups = get().groups
       .map((group) => ({ ...group, members: group.members.filter((member) => liveIds.has(member)) }))
       .filter((group) => group.members.length >= 2)
-    record(get, set, { bodies, groups, selection: [] }, `Deleted ${ids.size} ${ids.size === 1 ? 'body' : 'bodies'}.`)
+    const lost = get().contacts.length - contacts.length
+    if (gone.length + lost === 0) {
+      set({ selection: [] })
+      return
+    }
+    const parts = [
+      ...(gone.length > 0 ? [`${gone.length} ${gone.length === 1 ? 'body' : 'bodies'}`] : []),
+      ...(lost > 0 ? [`${lost} contact${lost === 1 ? '' : 's'}`] : []),
+    ]
+    record(get, set, { bodies, groups, contacts, selection: [] }, `Deleted ${parts.join(' and ')}. The arrow brings it back.`)
   },
 
-  reset() {
-    record(get, set, { bodies: [], groups: [], selection: [], contacts: [], draft: null, tool: 'body', imported: null }, HINT.body)
+  cancelDraft() {
+    get().setTool('select')
+  },
+
+  clear() {
+    record(
+      get,
+      set,
+      { bodies: [], groups: [], selection: [], contacts: [], draft: null, tool: 'body', imported: null, name: '' },
+      'Cleared. The arrow brings it back, and saved modules stay. Click the first base corner to draw a new body.',
+    )
   },
 
   async save() {
@@ -558,7 +604,7 @@ export const moduleStore = createStore<ModuleState>()((set, get) => ({
         imported: { box: parsed.box, bodyStlB64: parsed.bodyStlB64, subtractStlB64: parsed.subtractStlB64, housing, x: 0, y: 0, z: 0 },
         bodies: [],
         groups: [],
-        selection: [],
+        selection: [IMPORTED],
         contacts: [],
         draft: null,
         tool: 'contact',
@@ -595,7 +641,7 @@ export const moduleStore = createStore<ModuleState>()((set, get) => ({
     const contacts = [...get().contacts, { x, y, z }]
     const side = imported.housing ? 'top' : contactSideIn(soupOf(base64ToBytes(imported.bodyStlB64)), { x, y, z })
     const hint = imported.housing ? '' : contactHint(side, z, Math.max(z0, z1))
-    record(get, set, { contacts, contactZ: z }, `Contact on the face at Z ${mm(z)}. ${side === 'top' ? 'A trace that ends here is printed 0.2 mm above it.' : ''} ${hint}`.replace(/ +/g, ' ').trim())
+    record(get, set, { contacts, contactZ: z, selection: [contactPick(contacts.length - 1)] }, `Contact on the face at Z ${mm(z)}. ${side === 'top' ? 'A trace that ends here is printed 0.2 mm above it.' : ''} ${hint}`.replace(/ +/g, ' ').trim())
   },
 
   addContact(id, x, y, z) {

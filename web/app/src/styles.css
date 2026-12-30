@@ -999,6 +999,66 @@ code.pointer {
   background: rgba(127, 208, 138, 0.12);
 }
 
+.ringed {
+  outline: 2px solid #f2d15c;
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.tutorial {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  width: 300px;
+  max-width: calc(100% - 24px);
+  box-sizing: border-box;
+  padding: 10px 12px 12px;
+  background: #1f2125;
+  border: 1px solid #f2d15c;
+  border-radius: 6px;
+}
+
+.tutorial-head,
+.tutorial-foot {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.tutorial h2 {
+  font-size: 15px;
+  margin: 6px 0;
+}
+
+.tutorial p {
+  margin: 0 0 12px;
+  line-height: 1.45;
+}
+
+.tutorial button {
+  font: inherit;
+  color: #ddd;
+  background: #2b2d31;
+  border: 1px solid #44464c;
+  border-radius: 4px;
+  padding: 3px 10px;
+  cursor: pointer;
+}
+
+.tutorial button:hover:not(:disabled) {
+  background: #35373c;
+}
+
+.tutorial button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.tutorial button.next {
+  background: #3d5a80;
+  border-color: #8fb4e8;
+}
+
 .builder-toolbar button.slice {
   background: #2f6b3a;
   border-color: #5fb36e;

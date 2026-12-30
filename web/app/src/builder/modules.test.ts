@@ -342,7 +342,7 @@ describe('module in the builder', () => {
     expect(store().contacts).toEqual([])
     store().undo()
     expect(store().imported).not.toBeNull()
-    store().reset()
+    store().clear()
     store().remove('Mover')
   })
 

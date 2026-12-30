@@ -27,7 +27,7 @@ function body(x0: number, y0: number, x1: number, y1: number): string {
   return m().bodies[m().bodies.length - 1].id
 }
 
-afterEach(() => m().reset())
+afterEach(() => m().clear())
 
 describe('selection window in Make module', () => {
   it('takes what is fully inside from left to right, and what it touches from right to left', () => {

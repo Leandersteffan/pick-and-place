@@ -40,7 +40,7 @@ beforeEach(() => vi.useFakeTimers())
 afterEach(() => {
   vi.useRealTimers()
   b().clear()
-  moduleStore.getState().reset()
+  moduleStore.getState().clear()
 })
 
 describe('the drawing after a reload', () => {
@@ -121,7 +121,7 @@ describe('Make module after a reload', () => {
     m().moveSelection(4, 0, 0)
     const { imported, contacts } = m()
     const kept = again(keptModule(m()))
-    m().reset()
+    m().clear()
     moduleStore.setState(moduleFromKept(kept) ?? {})
     expect(m().imported).toEqual(imported)
     expect(m().contacts).toEqual(contacts)

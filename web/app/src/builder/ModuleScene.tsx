@@ -2,7 +2,7 @@
 // Shift + right drag or middle drag pans, the wheel zooms, and a left drag
 // orbits too, except with Select on, where it is a selection window. A left
 // click on empty space draws a body corner or places a contact; a click on a
-// body selects it, Shift-click adds. An imported mesh is
+// body selects it, Shift-click adds. With Select on, a contact can be clicked too. An imported mesh is
 // selected the same way, and a drag moves it in X and Y. A body is two base
 // corners then a typed height, like Rhino's box, and Draw body adds another one.
 import { OrbitControls } from '@react-three/drei'
@@ -16,7 +16,7 @@ import Bed from '../scene/Bed'
 import BuilderGrid from './BuilderGrid'
 import type { Body } from './design'
 import { base64ToBytes } from '../backend/client'
-import { IMPORTED, moduleStore, type Imported } from './moduleStore'
+import { contactPick, IMPORTED, moduleStore, type Imported } from './moduleStore'
 import { topContactAt } from './modules'
 import { Backdrop, DRAG_PX, isDrag, MarqueeBox, windowPicks, type Marquee } from './selectWindow'
 import { bodyStl } from './slice'
@@ -86,8 +86,10 @@ function ImportedMesh({
   )
 }
 
+const CONTACT_R = 0.45
+
 /** The box of everything that can be selected here, for the selection window. */
-export function moduleBoxes(bodies: readonly Body[], imported: Imported | null): { pick: string; min: Vec3; max: Vec3 }[] {
+export function moduleBoxes(bodies: readonly Body[], imported: Imported | null, contacts: readonly Vec3[] = []): { pick: string; min: Vec3; max: Vec3 }[] {
   const boxes = bodies.map((body) => ({
     pick: body.id,
     min: { x: Math.min(body.x0, body.x1), y: Math.min(body.y0, body.y1), z: Math.min(body.z0, body.z1) },
@@ -97,6 +99,16 @@ export function moduleBoxes(bodies: readonly Body[], imported: Imported | null):
     const { box, x, y, z } = imported
     boxes.push({ pick: IMPORTED, min: { x: box[0] + x, y: box[1] + y, z: box[2] + z }, max: { x: box[3] + x, y: box[4] + y, z: box[5] + z } })
   }
+  contacts.forEach((contact, index) => {
+    const x = contact.x + (imported?.x ?? 0)
+    const y = contact.y + (imported?.y ?? 0)
+    const z = contact.z + (imported?.z ?? 0)
+    boxes.push({
+      pick: contactPick(index),
+      min: { x: x - CONTACT_R, y: y - CONTACT_R, z: z - CONTACT_R },
+      max: { x: x + CONTACT_R, y: y + CONTACT_R, z: z + CONTACT_R },
+    })
+  })
   return boxes
 }
 
@@ -147,7 +159,7 @@ function ModuleWorld({ onMarquee }: { onMarquee: (rect: Marquee | null) => void 
         if (!isDrag(box)) return
         const at = el.getBoundingClientRect()
         const state = moduleStore.getState()
-        state.selectMany(windowPicks(box, camera, at.width, at.height, moduleBoxes(state.bodies, state.imported)), event.shiftKey)
+        state.selectMany(windowPicks(box, camera, at.width, at.height, moduleBoxes(state.bodies, state.imported, state.contacts)), event.shiftKey)
         return
       }
       if (!dragRef.current) return
@@ -259,10 +271,15 @@ function ModuleWorld({ onMarquee }: { onMarquee: (rect: Marquee | null) => void 
         <mesh
           key={index}
           position={[contact.x + (imported?.x ?? 0), contact.y + (imported?.y ?? 0), contact.z + (imported?.z ?? 0)]}
-          raycast={() => undefined}
+          raycast={tool === 'select' ? THREE.Mesh.prototype.raycast : () => undefined}
+          onPointerDown={(event) => event.stopPropagation()}
+          onClick={(event) => {
+            event.stopPropagation()
+            if (!wasDrag(event.nativeEvent)) moduleStore.getState().selectBody(contactPick(index), event.shiftKey)
+          }}
         >
-          <sphereGeometry args={[0.45, 16, 12]} />
-          <meshStandardMaterial color="#dc1e1e" />
+          <sphereGeometry args={[CONTACT_R, 16, 12]} />
+          <meshStandardMaterial color={selection.includes(contactPick(index)) ? '#ffd21f' : '#dc1e1e'} />
         </mesh>
       ))}
       {bodyPreview}
